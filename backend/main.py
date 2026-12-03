@@ -8,6 +8,7 @@ import hmac
 import secrets
 import time
 import random
+import asyncio
 from typing import List, Optional
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -321,9 +322,157 @@ def normalize_optional_bool(value, field_name: str):
             return True
         if normalized in false_values:
             return False
-    raise ValueError(
+    raise InvalidGenerationOutput(
         f"Поле {field_name} должно быть true/false или Да/Нет, получено: {value!r}"
     )
+
+
+ALLOWED_NODE_TYPES = {"Concept", "Formula", "Quantity", "Definition"}
+ALLOWED_EDGE_RELATIONS = {
+    "RELATES_TO", "DEFINED_AS", "PART_OF", "MEASURED_IN", "EQUAL_TO"
+}
+ALLOWED_CARD_TYPES = {"def", "choice", "stmt", "tf", "yn"}
+
+
+class InvalidGenerationOutput(ValueError):
+    """Ответ модели получен, но не прошёл прикладную проверку."""
+
+
+class GenerationTooLong(ValueError):
+    """Модель остановилась из-за ограничения выходных токенов."""
+
+
+def validate_generation_result(result: dict, expected_counts: dict):
+    """Проверяет структуру и смысловые ссылки перед записью в БД."""
+    if not isinstance(result, dict):
+        raise InvalidGenerationOutput("Корень ответа должен быть JSON-объектом")
+
+    graph_data = result.get("graph")
+    cards_data = result.get("cards")
+    if not isinstance(graph_data, dict):
+        raise InvalidGenerationOutput("Поле graph отсутствует или не является объектом")
+    if not isinstance(cards_data, list):
+        raise InvalidGenerationOutput("Поле cards отсутствует или не является массивом")
+
+    nodes = graph_data.get("nodes")
+    edges = graph_data.get("edges")
+    if not isinstance(nodes, list):
+        raise InvalidGenerationOutput("graph.nodes должен быть массивом")
+    if not isinstance(edges, list):
+        raise InvalidGenerationOutput("graph.edges должен быть массивом, даже если он пустой")
+
+    node_ids = set()
+    for index, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            raise InvalidGenerationOutput(f"Узел #{index + 1} должен быть объектом")
+        node_id = node.get("id")
+        label = node.get("label")
+        node_type = node.get("type")
+        if not isinstance(node_id, str) or not node_id.strip():
+            raise InvalidGenerationOutput(f"У узла #{index + 1} отсутствует непустой id")
+        if node_id in node_ids:
+            raise InvalidGenerationOutput(f"Повторяется id узла: {node_id}")
+        if not isinstance(label, str) or not label.strip():
+            raise InvalidGenerationOutput(f"У узла {node_id} отсутствует label")
+        if not isinstance(node_type, str) or node_type not in ALLOWED_NODE_TYPES:
+            raise InvalidGenerationOutput(f"Недопустимый type узла {node_id}: {node_type!r}")
+        node_ids.add(node_id)
+
+    for index, edge in enumerate(edges):
+        if not isinstance(edge, dict):
+            raise InvalidGenerationOutput(f"Связь #{index + 1} должна быть объектом")
+        source = edge.get("source")
+        target = edge.get("target")
+        relation = edge.get("relation")
+        if (not isinstance(source, str) or not isinstance(target, str)
+                or source not in node_ids or target not in node_ids):
+            raise InvalidGenerationOutput(
+                f"Связь #{index + 1} ссылается на отсутствующий узел: {source!r} -> {target!r}"
+            )
+        if not isinstance(relation, str) or relation not in ALLOWED_EDGE_RELATIONS:
+            raise InvalidGenerationOutput(
+                f"Недопустимое отношение в связи #{index + 1}: {relation!r}"
+            )
+
+    actual_counts = {card_type: 0 for card_type in ALLOWED_CARD_TYPES}
+    for index, card in enumerate(cards_data):
+        if not isinstance(card, dict):
+            raise InvalidGenerationOutput(f"Карточка #{index + 1} должна быть объектом")
+
+        card_type = card.get("type")
+        question = card.get("q")
+        if not isinstance(card_type, str) or card_type not in ALLOWED_CARD_TYPES:
+            raise InvalidGenerationOutput(
+                f"Недопустимый тип карточки #{index + 1}: {card_type!r}"
+            )
+        for optional_text_field in ("a", "why"):
+            optional_value = card.get(optional_text_field)
+            if optional_value is not None and not isinstance(optional_value, str):
+                raise InvalidGenerationOutput(
+                    f"Поле {optional_text_field} карточки #{index + 1} должно быть строкой или null"
+                )
+        if not isinstance(question, str) or not question.strip():
+            raise InvalidGenerationOutput(f"У карточки #{index + 1} отсутствует вопрос q")
+        actual_counts[card_type] += 1
+
+        if card_type == "def":
+            if not isinstance(card.get("a"), str) or not card["a"].strip():
+                raise InvalidGenerationOutput(f"У карточки def #{index + 1} отсутствует ответ a")
+        elif card_type == "choice":
+            options = card.get("options")
+            correct = card.get("correct")
+            if not isinstance(options, list) or len(options) < 2:
+                raise InvalidGenerationOutput(
+                    f"У карточки choice #{index + 1} должно быть минимум 2 варианта"
+                )
+            if not all(isinstance(option, str) and option.strip() for option in options):
+                raise InvalidGenerationOutput(
+                    f"Варианты карточки choice #{index + 1} должны быть непустыми строками"
+                )
+            if not isinstance(correct, int) or isinstance(correct, bool) or not 0 <= correct < len(options):
+                raise InvalidGenerationOutput(
+                    f"Индекс correct карточки choice #{index + 1} выходит за границы options"
+                )
+        elif card_type == "tf":
+            card["truth"] = normalize_optional_bool(card.get("truth"), "truth")
+            if card["truth"] is None:
+                raise InvalidGenerationOutput(f"У карточки tf #{index + 1} отсутствует truth")
+        elif card_type == "yn":
+            card["yes"] = normalize_optional_bool(card.get("yes"), "yes")
+            if card["yes"] is None:
+                raise InvalidGenerationOutput(f"У карточки yn #{index + 1} отсутствует yes")
+        elif card_type == "stmt":
+            if not isinstance(card.get("why"), str) or not card["why"].strip():
+                raise InvalidGenerationOutput(
+                    f"У карточки stmt #{index + 1} отсутствует пояснение why"
+                )
+
+        # Дополнительные булевы поля приводим к типу bool, если они присутствуют.
+        if card_type != "tf":
+            card["truth"] = normalize_optional_bool(card.get("truth"), "truth")
+        if card_type != "yn":
+            card["yes"] = normalize_optional_bool(card.get("yes"), "yes")
+
+    for card_type, expected in expected_counts.items():
+        actual = actual_counts.get(card_type, 0)
+        if actual != expected:
+            raise InvalidGenerationOutput(
+                f"Ожидалось карточек {card_type}: {expected}, получено: {actual}"
+            )
+
+    return graph_data, cards_data
+
+
+def get_error_message(exc: Exception) -> str:
+    """Достаёт короткое описание ошибки API, включая тело ответа, если оно есть."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        if isinstance(error, dict):
+            message = error.get("message") or error.get("code")
+            if message:
+                return str(message)
+    return str(exc)
 
 
 @app.post("/api/generate")
@@ -420,102 +569,230 @@ async def generate_set_from_text(request: Request, db: AsyncSession = Depends(ge
     {text}
     """
 
-    try:
-        response = llm_client.chat.completions.create(
-            model="openai/gpt-oss-120b",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            response_format={"type": "json_object"},
-            temperature=0,
-            reasoning_effort="medium"
+    # Groq Structured Outputs: модель gpt-oss-120b поддерживает strict JSON Schema.
+    # Все поля обязательны; необязательные значения передаются как null.
+    generation_schema = {
+        "type": "object",
+        "properties": {
+            "graph": {
+                "type": "object",
+                "properties": {
+                    "nodes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "label": {"type": "string"},
+                                "type": {
+                                    "type": "string",
+                                    "enum": ["Concept", "Formula", "Quantity", "Definition"]
+                                }
+                            },
+                            "required": ["id", "label", "type"],
+                            "additionalProperties": False
+                        }
+                    },
+                    "edges": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string"},
+                                "target": {"type": "string"},
+                                "relation": {
+                                    "type": "string",
+                                    "enum": [
+                                        "RELATES_TO", "DEFINED_AS", "PART_OF",
+                                        "MEASURED_IN", "EQUAL_TO"
+                                    ]
+                                }
+                            },
+                            "required": ["source", "target", "relation"],
+                            "additionalProperties": False
+                        }
+                    }
+                },
+                "required": ["nodes", "edges"],
+                "additionalProperties": False
+            },
+            "cards": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "enum": ["def", "choice", "stmt", "tf", "yn"]
+                        },
+                        "q": {"type": "string"},
+                        "a": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "options": {
+                            "anyOf": [
+                                {"type": "array", "items": {"type": "string"}},
+                                {"type": "null"}
+                            ]
+                        },
+                        "correct": {
+                            "anyOf": [{"type": "integer"}, {"type": "null"}]
+                        },
+                        "truth": {
+                            "anyOf": [{"type": "boolean"}, {"type": "null"}]
+                        },
+                        "yes": {
+                            "anyOf": [{"type": "boolean"}, {"type": "null"}]
+                        },
+                        "why": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                    },
+                    "required": [
+                        "type", "q", "a", "options", "correct",
+                        "truth", "yes", "why"
+                    ],
+                    "additionalProperties": False
+                }
+            }
+        },
+        "required": ["graph", "cards"],
+        "additionalProperties": False
+    }
+
+    expected_counts = {}
+    for card_type in ALLOWED_CARD_TYPES:
+        value = counts.get(card_type, 0) if isinstance(counts, dict) else 0
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Количество карточек для {card_type} должно быть целым числом >= 0"
+            )
+        expected_counts[card_type] = value
+
+    # Первая попытка использует строгую JSON Schema. Если проверка ответа
+    # не проходит, делаем только одну исправляющую попытку в JSON mode.
+    # 429/403/401 не повторяем: повторы не исправят квоту или права доступа.
+    max_attempts = 2
+    repair_message = ""
+    generation_result = None
+    last_generation_error = None
+
+    for attempt in range(max_attempts):
+        use_strict_schema = (attempt == 0)
+        current_user_prompt = user_prompt
+        if repair_message:
+            current_user_prompt += (
+                "\n\nВАЖНО: предыдущая попытка не прошла проверку. "
+                f"Исправь конкретную проблему: {repair_message}. "
+                "Верни полный результат заново, не пропускай обязательные поля, "
+                "не добавляй комментарии вне JSON."
+            )
+
+        response_format = (
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "study_graph_and_flashcards",
+                    "strict": True,
+                    "schema": generation_schema
+                }
+            }
+            if use_strict_schema
+            else {"type": "json_object"}
         )
 
-        raw = response.choices[0].message.content or ""
-
-        # Сначала пробуем прочитать весь ответ
         try:
-            result = json.loads(raw)
-        except json.JSONDecodeError:
-            # Если модель добавила лишний текст или Markdown,
-            # ищем JSON-объект внутри ответа
-            start = raw.find("{")
+            response = llm_client.chat.completions.create(
+                model="openai/gpt-oss-120b",
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": current_user_prompt}
+                ],
+                response_format=response_format,
+                temperature=0,
+                max_completion_tokens=900,
+                reasoning_effort="low"
+                # reasoning_format удалён: GPT-OSS через этот вызов его не принимает.
+            )
 
-            if start == -1:
-                raise ValueError("JSON-объект не найден в ответе модели")
-
-            result, _ = json.JSONDecoder().raw_decode(raw[start:])
-
-        # Проверяем структуру результата
-        if not isinstance(result, dict):
-            raise ValueError("Ответ модели не является объектом")
-
-        graph_data = result.get("graph")
-        cards_data = result.get("cards")
-
-        if not isinstance(graph_data, dict):
-            raise ValueError("Отсутствует корректный граф")
-
-        nodes = graph_data.get("nodes")
-        if not isinstance(nodes, list):
-            raise ValueError("Отсутствует список узлов")
-
-        # Некоторые модели называют рёбра relations/connections или
-        # вовсе пропускают пустой массив. Нормализуем это к graph.edges.
-        edges = graph_data.get("edges")
-        if edges is None:
-            edges = graph_data.get(
-                "relations",
-                graph_data.get(
-                    "connections",
-                    graph_data.get("links", result.get("edges", result.get("relations", [])))
+            choice = response.choices[0]
+            if choice.finish_reason == "length":
+                raise GenerationTooLong(
+                    "Модель достигла лимита 900 токенов. Уменьши конспект или число карточек."
                 )
-            )
-        if not isinstance(edges, list):
-            raise ValueError("Поле graph.edges должно быть списком")
-        graph_data["edges"] = edges
 
-        # Не сохраняем ссылки на несуществующие узлы.
-        node_ids = {
-            node.get("id") for node in nodes
-            if isinstance(node, dict) and isinstance(node.get("id"), str)
-        }
-        normalized_edges = []
-        for edge in edges:
-            if not isinstance(edge, dict):
+            raw = choice.message.content or ""
+            if not raw.strip():
+                raise InvalidGenerationOutput("Модель вернула пустой ответ")
+
+            result = json.loads(raw)
+            graph_data, cards_data = validate_generation_result(result, expected_counts)
+            generation_result = (graph_data, cards_data)
+            break
+
+        except GenerationTooLong as e:
+            # Повтор того же запроса с тем же лимитом почти наверняка снова обрежет JSON.
+            raise HTTPException(status_code=422, detail=str(e))
+
+        except Exception as e:
+            last_generation_error = e
+            status_code = getattr(e, "status_code", None)
+            message = get_error_message(e)
+            message_lower = message.casefold()
+
+            # Ошибки доступа и лимитов не лечатся повторной генерацией.
+            if status_code == 429:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Groq ограничил частоту/объём запросов. Повторите позже; автоматический повтор отключён."
+                )
+            if status_code in (401, 403):
+                raise HTTPException(
+                    status_code=502,
+                    detail="Groq отклонил доступ к API или модели. Проверьте ключ и разрешения модели."
+                )
+
+            is_format_problem = (
+                isinstance(e, (json.JSONDecodeError, InvalidGenerationOutput))
+                or (status_code == 400 and "failed to validate json" in message_lower)
+            )
+
+            if is_format_problem and attempt + 1 < max_attempts:
+                repair_message = message[:500]
+                print(
+                    f"LLM: формат/структура ответа не прошли проверку; "
+                    f"выполняю исправляющую попытку {attempt + 2}/{max_attempts}. "
+                    f"Причина: {message[:700]}"
+                )
+                # Даём API небольшую паузу. При 429 повтор всё равно не выполняется.
+                await asyncio.sleep(1.5)
                 continue
-            source = edge.get("source")
-            target = edge.get("target")
-            if source in node_ids and target in node_ids:
-                normalized_edges.append({
-                    "source": source,
-                    "target": target,
-                    "relation": edge.get("relation", "RELATES_TO")
-                })
-        graph_data["edges"] = normalized_edges
 
-        if not isinstance(cards_data, list):
-            raise ValueError("Отсутствует список карточек")
+            error_body = getattr(e, "body", None)
+            print(f"Ошибка генерации LLM: {repr(e)}")
+            if error_body is not None:
+                try:
+                    print("Подробности ответа Groq:", json.dumps(error_body, ensure_ascii=False)[:3000])
+                except TypeError:
+                    print("Подробности ответа Groq:", str(error_body)[:3000])
 
-        # SQLAlchemy Boolean не принимает строки «Да»/«Нет».
-        # Приводим значения к настоящим bool до сохранения в БД.
-        for card_data in cards_data:
-            if not isinstance(card_data, dict):
-                raise ValueError("Каждая карточка должна быть JSON-объектом")
-            card_data["truth"] = normalize_optional_bool(
-                card_data.get("truth"), "truth"
+            if isinstance(e, InvalidGenerationOutput) or isinstance(e, json.JSONDecodeError):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"ИИ дважды вернул результат неверной структуры: {message[:300]}"
+                )
+            if status_code == 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Groq не принял формат генерации даже после резервной попытки. Подробности в логах Backend."
+                )
+            raise HTTPException(
+                status_code=502 if status_code else 500,
+                detail="Ошибка генерации ИИ. Подробности — в логах Backend."
             )
-            card_data["yes"] = normalize_optional_bool(
-                card_data.get("yes"), "yes"
-            )
 
-    except Exception as e:
-        print(f"Ошибка генерации LLM: {repr(e)}")
-        raise HTTPException(
-            status_code=500,
-            detail="Ошибка генерации или обработки ответа ИИ"
-        )
+    if generation_result is None:
+        detail = get_error_message(last_generation_error) if last_generation_error else "Неизвестная ошибка"
+        raise HTTPException(status_code=502, detail=f"Не удалось получить корректный результат: {detail[:300]}")
+
+    graph_data, cards_data = generation_result
 
     # Сохраняем сгенерированный набор и граф.
     new_set = FlashcardSet(
