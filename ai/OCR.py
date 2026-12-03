@@ -130,7 +130,7 @@ def clean_ocr_text(ocr_text: str) -> str:
     try:
         client = OpenAI(
             api_key=QWEN_API_KEY,
-            base_url="https://qwen.aikit.club/v1/chat/completions",
+            base_url="https://qwen.aikit.club/v1",
         )
         response = client.chat.completions.create(
             model="qwen4-max",

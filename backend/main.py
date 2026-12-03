@@ -130,7 +130,7 @@ if not QWEN_API_KEY:
     print("Генерация карточек работать не будет.\n")
     llm_client = None
 else:
-    llm_client = OpenAI(api_key=QWEN_API_KEY, base_url="https://qwen.aikit.club/v1/chat/completions")
+    llm_client = OpenAI(api_key=QWEN_API_KEY, base_url="https://qwen.aikit.club/v1")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -234,68 +234,134 @@ async def generate_set_from_text(request: Request, db: AsyncSession = Depends(ge
     if not text:
         raise HTTPException(status_code=400, detail="Текст пуст")
 
-    system_prompt = f"""Ты — ИИ-методист. Проанализируй текст конспекта.
-Верни СТРОГО валидный JSON (без ```json) в таком формате:
-{{
-  "graph": {{
-    "nodes": [{{"id": "string", "label": "string", "type": "Concept|Formula|Quantity|Definition"}}],
-    "edges": [{{"source": "id", "target": "id", "relation": "RELATES_TO|DEFINED_AS|PART_OF|MEASURED_IN|EQUAL_TO"}}]
-  }},
-  "cards": [
-    {{
-      "type": "def|choice|stmt|tf|yn",
-      "q": "Текст вопроса",
-      "a": "Текст ответа (только для def)",
-      "options": ["Вариант 1", "Вариант 2"], 
-      "correct": 0, 
-      "truth": true, 
-      "yes": true, 
-      "why": "Пояснение"
-    }}
-  ]
-}}
-Сгенерируй примерно такое количество карточек: {json.dumps(counts, ensure_ascii=False)}.
-Текст: {text}
-"""
+    system_prompt = """
+    Ты — ИИ-методист. Проанализируй учебный конспект.
+
+    Твоя задача:
+    1. Выделить ключевые понятия и темы.
+    2. Построить граф взаимосвязей между ними.
+    3. Сгенерировать учебные карточки для проверки знаний.
+
+    Верни строго один JSON-объект. Не добавляй Markdown,
+    пояснения или текст за пределами JSON.
+
+    Структура JSON:
+
+    {
+        "graph": {
+            "nodes": [
+                {
+                    "id": "уникальный идентификатор",
+                    "label": "Название понятия",
+                    "type": "Concept"
+                }
+            ],
+            "edges": [
+                {
+                    "source": "id исходного узла",
+                    "target": "id целевого узла",
+                    "relation": "RELATES_TO"
+                }
+            ]
+        },
+        "cards": [
+            {
+                "type": "def",
+                "q": "Вопрос",
+                "a": "Ответ",
+                "options": null,
+                "correct": null,
+                "truth": null,
+                "yes": null,
+                "why": "Пояснение"
+            }
+        ]
+    }
+
+    Допустимые типы узлов:
+    Concept, Formula, Quantity, Definition.
+
+    Допустимые отношения:
+    RELATES_TO, DEFINED_AS, PART_OF, MEASURED_IN, EQUAL_TO.
+
+    Допустимые типы карточек:
+    def, choice, stmt, tf, yn.
+
+    Правила:
+    - ID каждого узла должен быть уникальным.
+    - Все source и target должны ссылаться на существующие узлы.
+    - Не придумывай информацию, отсутствующую в конспекте.
+    - Для карточек def заполняй a.
+    - Для choice заполняй options и correct (индекс правильного ответа, начиная с 0).
+    - Для tf заполняй truth.
+    - Для yn заполняй yes.
+    - Для stmt используй q и why.
+    - Неиспользуемые поля карточек заполняй null.
+    - Количество карточек должно соответствовать запросу.
+    """
+
+    user_prompt = f"""
+    Создай граф и карточки по следующему конспекту.
+
+    Требуемое количество карточек:
+    {json.dumps(counts, ensure_ascii=False)}
+
+    Текст конспекта:
+    {text}
+    """
 
     try:
         response = llm_client.chat.completions.create(
             model="qwen4-max",
-            messages=[{"role": "user", "content": system_prompt}],
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            response_format={"type": "json_object"},
             temperature=0,
-            reasoning_effort="auto",
-            response_format={"type": "json_object"}
+            reasoning_effort="none"
         )
-        raw = response.choices[0].message.content.strip()
-        if raw.startswith("```"): raw = raw.strip("`").replace("json", "", 1).strip()
-        
-        result = json.loads(raw)
-        graph_data = result.get("graph", {})
-        cards_data = result.get("cards", [])
+
+        raw = response.choices[0].message.content or ""
+
+        # Сначала пробуем прочитать весь ответ
+        try:
+            result = json.loads(raw)
+        except json.JSONDecodeError:
+            # Если модель добавила лишний текст или Markdown,
+            # ищем JSON-объект внутри ответа
+            start = raw.find("{")
+
+            if start == -1:
+                raise ValueError("JSON-объект не найден в ответе модели")
+
+            result, _ = json.JSONDecoder().raw_decode(raw[start:])
+
+        # Проверяем структуру результата
+        if not isinstance(result, dict):
+            raise ValueError("Ответ модели не является объектом")
+
+        graph_data = result.get("graph")
+        cards_data = result.get("cards")
+
+        if not isinstance(graph_data, dict):
+            raise ValueError("Отсутствует корректный граф")
+
+        if not isinstance(graph_data.get("nodes"), list):
+            raise ValueError("Отсутствует список узлов")
+
+        if not isinstance(graph_data.get("edges"), list):
+            raise ValueError("Отсутствует список связей")
+
+        if not isinstance(cards_data, list):
+            raise ValueError("Отсутствует список карточек")
+
     except Exception as e:
-        print(f"Ошибка LLM: {e}")
-        raise HTTPException(status_code=500, detail="Ошибка генерации ИИ")
-
-    new_set = FlashcardSet(
-        user_id=user.id, title=title, subject=subject, source="OCR",
-        graph_data=json.dumps(graph_data, ensure_ascii=False)
-    )
-    db.add(new_set)
-    await db.flush() 
-
-    for c in cards_data:
-        card = Card(
-            set_id=new_set.id, type=c.get("type"),
-            q=c.get("q"), a=c.get("a"),
-            options_json=json.dumps(c.get("options"), ensure_ascii=False) if c.get("options") else None,
-            correct=c.get("correct"), truth=c.get("truth"), yes=c.get("yes"), why=c.get("why")
+        print(f"Ошибка генерации LLM: {repr(e)}")
+        raise HTTPException(
+            status_code=500,
+            detail="Ошибка генерации или обработки ответа ИИ"
         )
-        db.add(card)
-    
-    await db.commit()
-    await db.refresh(new_set)
-    
-    return {"set_id": new_set.id, "graph": graph_data, "cards": cards_data}
 
 @app.get("/api/sets", response_model=List[SetResponse])
 async def get_sets(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
