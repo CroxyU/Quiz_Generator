@@ -219,7 +219,28 @@ async def process_ocr(file: UploadFile = File(...)):
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
-
+@app.get("/api/me")
+async def get_me(request: Request, db: AsyncSession = Depends(get_db)):
+    auth_header = request.headers.get("Authorization")
+    user = None
+    
+    if auth_header:
+        token = auth_header.replace("Bearer ", "").strip()
+        if token.isdigit():
+            user = await db.get(User, int(token))
+            
+    if not user:
+        user = await get_current_user(db)
+        
+    return {
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "email": user.email,
+            "name": user.name,
+            "directions": json.loads(user.directions) if user.directions else []
+        }
+    }
 @app.post("/api/generate")
 async def generate_set_from_text(request: Request, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     if not llm_client:
