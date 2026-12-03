@@ -2,6 +2,12 @@ import os
 import json
 import shutil
 import uuid
+import base64
+import hashlib
+import hmac
+import secrets
+import time
+import random
 from typing import List, Optional
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -72,6 +78,54 @@ class Card(Base):
     set: Mapped["FlashcardSet"] = relationship(back_populates="cards")
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
+# Подпись токенов авторизации. В .env желательно задать постоянный AUTH_SECRET_KEY.
+AUTH_SECRET_KEY = os.getenv("AUTH_SECRET_KEY")
+if not AUTH_SECRET_KEY:
+    AUTH_SECRET_KEY = secrets.token_urlsafe(32)
+    print(
+        "ВНИМАНИЕ: AUTH_SECRET_KEY не задан. Создан временный ключ; "
+        "после перезапуска сервера пользователям потребуется войти снова. "
+        "Добавьте AUTH_SECRET_KEY в .env."
+    )
+
+ACCESS_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 дней
+
+
+def create_access_token(user_id: int) -> str:
+    """Создаёт подписанный токен без сторонней JWT-зависимости."""
+    expires_at = int(time.time()) + ACCESS_TOKEN_TTL_SECONDS
+    payload = f"{user_id}:{expires_at}"
+    payload_encoded = base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+    signature = hmac.new(
+        AUTH_SECRET_KEY.encode(), payload_encoded.encode(), hashlib.sha256
+    ).hexdigest()
+    return f"{payload_encoded}.{signature}"
+
+
+def get_user_id_from_token(token: str) -> Optional[int]:
+    """Проверяет подпись и срок действия токена; возвращает ID пользователя."""
+    try:
+        payload_encoded, provided_signature = token.split(".", 1)
+        expected_signature = hmac.new(
+            AUTH_SECRET_KEY.encode(), payload_encoded.encode(), hashlib.sha256
+        ).hexdigest()
+
+        if not hmac.compare_digest(provided_signature, expected_signature):
+            return None
+
+        padding = "=" * (-len(payload_encoded) % 4)
+        payload = base64.urlsafe_b64decode(payload_encoded + padding).decode()
+        user_id_text, expires_at_text = payload.split(":", 1)
+        user_id = int(user_id_text)
+        expires_at = int(expires_at_text)
+
+        if user_id <= 0 or expires_at <= int(time.time()):
+            return None
+
+        return user_id
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return None
+
 class UserCreate(BaseModel):
     username: str
     email: str
@@ -124,13 +178,13 @@ class SetResponse(BaseModel):
 #     llm_client = None
 # else:
 #     llm_client = OpenAI(api_key=SILICONFLOW_API_KEY, base_url="https://api.siliconflow.com/v1")
-QWEN_API_KEY = os.getenv("QWEN_API_KEY")
+QWEN_API_KEY = os.getenv("GROQ_API_KEY")
 if not QWEN_API_KEY:
     print("\nВНИМАНИЕ: Ключ QWEN_API_KEY не найден в .env!")
     print("Генерация карточек работать не будет.\n")
     llm_client = None
 else:
-    llm_client = OpenAI(api_key=QWEN_API_KEY, base_url="https://qwen.aikit.club/v1")
+    llm_client = OpenAI(api_key=QWEN_API_KEY, base_url="https://api.groq.com/openai/v1")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -153,15 +207,36 @@ async def get_db():
     async with AsyncSessionLocal() as session:
         yield session
 
-async def get_current_user(db: AsyncSession = Depends(get_db)):
-    stmt = select(User).limit(1)
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
+async def get_current_user(
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    auth_header = request.headers.get("Authorization", "")
+    scheme, _, token = auth_header.partition(" ")
+
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(
+            status_code=401,
+            detail="Требуется авторизация. Войдите в аккаунт.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    user_id = get_user_id_from_token(token.strip())
+    if user_id is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Токен недействителен или истёк. Войдите снова.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    user = await db.get(User, user_id)
     if not user:
-        user = User(username="testuser", email="test@test.com", password_hash="", name="Студент")
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
+        raise HTTPException(
+            status_code=401,
+            detail="Пользователь не найден. Войдите снова.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
     return user
 
 @app.post("/api/auth/register", response_model=TokenResponse)
@@ -181,7 +256,7 @@ async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
     await db.commit()
     await db.refresh(new_user)
     
-    return {"token": str(new_user.id), "user": {
+    return {"token": create_access_token(new_user.id), "user": {
         "id": new_user.id, "username": new_user.username, "email": new_user.email, 
         "name": new_user.name, "directions": []
     }}
@@ -194,7 +269,7 @@ async def login(data: UserLogin, db: AsyncSession = Depends(get_db)):
     if not user or not pwd_context.verify(data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Неверный логин или пароль")
         
-    return {"token": str(user.id), "user": {
+    return {"token": create_access_token(user.id), "user": {
         "id": user.id, "username": user.username, "email": user.email, 
         "name": user.name, "directions": json.loads(user.directions)
     }}
@@ -220,18 +295,7 @@ async def process_ocr(file: UploadFile = File(...)):
         if os.path.exists(temp_path):
             os.remove(temp_path)
 @app.get("/api/me")
-async def get_me(request: Request, db: AsyncSession = Depends(get_db)):
-    auth_header = request.headers.get("Authorization")
-    user = None
-    
-    if auth_header:
-        token = auth_header.replace("Bearer ", "").strip()
-        if token.isdigit():
-            user = await db.get(User, int(token))
-            
-    if not user:
-        user = await get_current_user(db)
-        
+async def get_me(user: User = Depends(get_current_user)):
     return {
         "user": {
             "id": user.id,
@@ -241,6 +305,27 @@ async def get_me(request: Request, db: AsyncSession = Depends(get_db)):
             "directions": json.loads(user.directions) if user.directions else []
         }
     }
+def normalize_optional_bool(value, field_name: str):
+    """Преобразует ответы модели вроде «Да»/«Нет» в bool для SQLite."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        true_values = {"да", "yes", "true", "1", "верно", "истина"}
+        false_values = {"нет", "no", "false", "0", "неверно", "ложь"}
+        if normalized in true_values:
+            return True
+        if normalized in false_values:
+            return False
+    raise ValueError(
+        f"Поле {field_name} должно быть true/false или Да/Нет, получено: {value!r}"
+    )
+
+
 @app.post("/api/generate")
 async def generate_set_from_text(request: Request, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     if not llm_client:
@@ -310,6 +395,10 @@ async def generate_set_from_text(request: Request, db: AsyncSession = Depends(ge
 
     Правила:
     - ID каждого узла должен быть уникальным.
+    - ОБЯЗАТЕЛЬНО возвращай graph.edges как массив, даже если он пустой.
+    - Для каждой обоснованной связи между понятиями добавляй объект
+      {"source": "id", "target": "id", "relation": "RELATES_TO"}.
+    - Не заменяй ключ edges на relations, connections или другие названия.
     - Все source и target должны ссылаться на существующие узлы.
     - Не придумывай информацию, отсутствующую в конспекте.
     - Для карточек def заполняй a.
@@ -333,14 +422,14 @@ async def generate_set_from_text(request: Request, db: AsyncSession = Depends(ge
 
     try:
         response = llm_client.chat.completions.create(
-            model="qwen4-max",
+            model="openai/gpt-oss-120b",
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
             ],
             response_format={"type": "json_object"},
             temperature=0,
-            reasoning_effort="none"
+            reasoning_effort="medium"
         )
 
         raw = response.choices[0].message.content or ""
@@ -368,14 +457,58 @@ async def generate_set_from_text(request: Request, db: AsyncSession = Depends(ge
         if not isinstance(graph_data, dict):
             raise ValueError("Отсутствует корректный граф")
 
-        if not isinstance(graph_data.get("nodes"), list):
+        nodes = graph_data.get("nodes")
+        if not isinstance(nodes, list):
             raise ValueError("Отсутствует список узлов")
 
-        if not isinstance(graph_data.get("edges"), list):
-            raise ValueError("Отсутствует список связей")
+        # Некоторые модели называют рёбра relations/connections или
+        # вовсе пропускают пустой массив. Нормализуем это к graph.edges.
+        edges = graph_data.get("edges")
+        if edges is None:
+            edges = graph_data.get(
+                "relations",
+                graph_data.get(
+                    "connections",
+                    graph_data.get("links", result.get("edges", result.get("relations", [])))
+                )
+            )
+        if not isinstance(edges, list):
+            raise ValueError("Поле graph.edges должно быть списком")
+        graph_data["edges"] = edges
+
+        # Не сохраняем ссылки на несуществующие узлы.
+        node_ids = {
+            node.get("id") for node in nodes
+            if isinstance(node, dict) and isinstance(node.get("id"), str)
+        }
+        normalized_edges = []
+        for edge in edges:
+            if not isinstance(edge, dict):
+                continue
+            source = edge.get("source")
+            target = edge.get("target")
+            if source in node_ids and target in node_ids:
+                normalized_edges.append({
+                    "source": source,
+                    "target": target,
+                    "relation": edge.get("relation", "RELATES_TO")
+                })
+        graph_data["edges"] = normalized_edges
 
         if not isinstance(cards_data, list):
             raise ValueError("Отсутствует список карточек")
+
+        # SQLAlchemy Boolean не принимает строки «Да»/«Нет».
+        # Приводим значения к настоящим bool до сохранения в БД.
+        for card_data in cards_data:
+            if not isinstance(card_data, dict):
+                raise ValueError("Каждая карточка должна быть JSON-объектом")
+            card_data["truth"] = normalize_optional_bool(
+                card_data.get("truth"), "truth"
+            )
+            card_data["yes"] = normalize_optional_bool(
+                card_data.get("yes"), "yes"
+            )
 
     except Exception as e:
         print(f"Ошибка генерации LLM: {repr(e)}")
@@ -383,6 +516,51 @@ async def generate_set_from_text(request: Request, db: AsyncSession = Depends(ge
             status_code=500,
             detail="Ошибка генерации или обработки ответа ИИ"
         )
+
+    # Сохраняем сгенерированный набор и граф.
+    new_set = FlashcardSet(
+        user_id=user.id,
+        title=title,
+        subject=subject,
+        source="Вставленный текст",
+        graph_data=json.dumps(graph_data, ensure_ascii=False)
+    )
+
+    try:
+        db.add(new_set)
+        await db.flush()  # Получаем new_set.id до сохранения карточек.
+
+        for card_data in cards_data:
+            db.add(Card(
+                set_id=new_set.id,
+                type=card_data.get("type"),
+                q=card_data.get("q"),
+                a=card_data.get("a"),
+                options_json=(
+                    json.dumps(card_data["options"], ensure_ascii=False)
+                    if card_data.get("options") is not None else None
+                ),
+                correct=card_data.get("correct"),
+                truth=card_data.get("truth"),
+                yes=card_data.get("yes"),
+                why=card_data.get("why")
+            ))
+
+        await db.commit()
+        await db.refresh(new_set)
+    except Exception as e:
+        await db.rollback()
+        print(f"Ошибка сохранения набора: {repr(e)}")
+        raise HTTPException(
+            status_code=500,
+            detail="ИИ сформировал результат, но не удалось сохранить набор"
+        )
+
+    return {
+        "set_id": new_set.id,
+        "graph": graph_data,
+        "cards": cards_data
+    }
 
 @app.get("/api/sets", response_model=List[SetResponse])
 async def get_sets(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
@@ -393,8 +571,15 @@ async def get_sets(db: AsyncSession = Depends(get_db), user: User = Depends(get_
 
 @app.get("/api/sets/{set_id}")
 async def get_set_detail(set_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    set_obj = await db.get(FlashcardSet, set_id)
-    if not set_obj: raise HTTPException(404, "Набор не найден")
+    set_stmt = select(FlashcardSet).where(
+        FlashcardSet.id == set_id,
+        FlashcardSet.user_id == user.id
+    )
+    set_result = await db.execute(set_stmt)
+    set_obj = set_result.scalar_one_or_none()
+    if not set_obj:
+        # Не раскрываем, существует ли чужой набор.
+        raise HTTPException(status_code=404, detail="Набор не найден")
     
     stmt = select(Card).where(Card.set_id == set_id)
     result = await db.execute(stmt)
@@ -408,33 +593,101 @@ async def get_set_detail(set_id: int, db: AsyncSession = Depends(get_db), user: 
             "correct": c.correct, "truth": c.truth, "yes": c.yes, "why": c.why
         } for c in cards]
     }
+@app.delete("/api/sets/{set_id}")
+async def delete_set(
+    set_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
+    # Удаляем только набор текущего пользователя.
+    stmt = select(FlashcardSet).where(
+        FlashcardSet.id == set_id,
+        FlashcardSet.user_id == user.id
+    )
+    result = await db.execute(stmt)
+    set_obj = result.scalar_one_or_none()
+
+    if not set_obj:
+        raise HTTPException(status_code=404, detail="Набор не найден")
+
+    try:
+        # Связь FlashcardSet.cards настроена с cascade="all, delete-orphan",
+        # поэтому SQLAlchemy также удалит все карточки этого набора.
+        await db.delete(set_obj)
+        await db.commit()
+    except Exception as e:
+        await db.rollback()
+        print(f"Ошибка удаления набора {set_id}: {repr(e)}")
+        raise HTTPException(
+            status_code=500,
+            detail="Не удалось удалить набор"
+        )
+
+    return {
+        "message": "Набор и связанные карточки успешно удалены",
+        "set_id": set_id
+    }
+
 app.mount("/static", StaticFiles(directory="frontend"), name="static")
 @app.get("/")
 async def root():
     return FileResponse("frontend/index.html")
 
 @app.post("/api/sets/{set_id}/quiz")
-async def start_quiz(set_id: int, request: Request, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def start_quiz(
+    set_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user)
+):
     data = await request.json()
-    counts = data.get("counts", {}) 
+    counts = data.get("counts", {})
+
+    if not isinstance(counts, dict):
+        raise HTTPException(status_code=400, detail="Поле counts должно быть объектом")
+
+    # Проверяем, что набор принадлежит текущему пользователю.
+    set_stmt = select(FlashcardSet).where(
+        FlashcardSet.id == set_id,
+        FlashcardSet.user_id == user.id
+    )
+    set_result = await db.execute(set_stmt)
+    set_obj = set_result.scalar_one_or_none()
+    if not set_obj:
+        raise HTTPException(status_code=404, detail="Набор не найден")
+
     stmt = select(Card).where(Card.set_id == set_id)
     result = await db.execute(stmt)
     all_cards = result.scalars().all()
-    
+
     if not all_cards:
         raise HTTPException(status_code=404, detail="В этом наборе нет карточек")
-    
-        selected_cards = []
-        for c in all_cards:
-            if counts.get(c.type, 0) > 0:
-                selected_cards.append(c)
-        cards_to_return = selected_cards
+
+    if not counts:
+        # Если фильтр не передан, возвращаем все карточки.
+        cards_to_return = list(all_cards)
     else:
-        cards_to_return = all_cards
-    
-    import random
+        # counts задаёт точное количество карточек каждого типа.
+        for card_type, amount in counts.items():
+            if (
+                not isinstance(card_type, str)
+                or not isinstance(amount, int)
+                or isinstance(amount, bool)
+                or amount < 0
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Количество карточек должно быть неотрицательным целым числом"
+                )
+
+        cards_to_return = []
+        for card_type, amount in counts.items():
+            type_cards = [card for card in all_cards if card.type == card_type]
+            random.shuffle(type_cards)
+            cards_to_return.extend(type_cards[:amount])
+
     random.shuffle(cards_to_return)
-    
+
     return {
         "cards": [{
             "id": c.id, "type": c.type, "q": c.q, "a": c.a,
@@ -442,3 +695,4 @@ async def start_quiz(set_id: int, request: Request, db: AsyncSession = Depends(g
             "correct": c.correct, "truth": c.truth, "yes": c.yes, "why": c.why
         } for c in cards_to_return]
     }
+

@@ -20,7 +20,7 @@ from openai import OpenAI
 load_dotenv(find_dotenv())
 
 OCR_SPACE_API_KEY: Optional[str] = os.getenv("OCR_SPACE_API_KEY")
-QWEN_API_KEY: Optional[str] = os.getenv("QWEN_API_KEY")
+QWEN_API_KEY: Optional[str] = os.getenv("GROQ_API_KEY")
 
 
 # ============================================================
@@ -130,15 +130,15 @@ def clean_ocr_text(ocr_text: str) -> str:
     try:
         client = OpenAI(
             api_key=QWEN_API_KEY,
-            base_url="https://qwen.aikit.club/v1",
+            base_url="https://api.groq.com/openai/v1",
         )
         response = client.chat.completions.create(
-            model="qwen4-max",
+            model="openai/gpt-oss-120b",
             messages=[
-                {"role": "system", "content": "Исправь опечатки OCR. Верни только текст, без комментариев."},
+                {"role": "system", "content": "Исправь опечатки OCR. Верни только текст , без комментариев."},
                 {"role": "user", "content": ocr_text},
             ],
-            reasoning_effort="auto"
+            reasoning_effort="medium",
         )
         cleaned = response.choices[0].message.content or ""
         return cleaned.strip() or ocr_text
