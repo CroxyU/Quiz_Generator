@@ -200,6 +200,9 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .file-row .name{flex:1;min-width:0}
 .file-row .name b{display:block;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-strong)}
 .file-row .name span{font-size:13px;color:var(--muted)}
+.file-card.is-over{border-color:var(--accent);background:var(--tint)}
+.file-list{display:flex;flex-direction:column;gap:8px;width:100%;max-width:420px;max-height:280px;overflow-y:auto}
+.file-actions{display:flex;flex-direction:column;align-items:center;gap:8px}
 .x-btn{flex:none;width:32px;height:32px;border-radius:999px;border:0;background:transparent;display:grid;place-items:center;cursor:pointer;color:var(--muted)}
 .x-btn:hover{background:var(--surface-2);color:var(--ink-strong)}
 textarea{display:block;width:100%;min-height:290px;resize:vertical;padding:16px;border-radius:16px;border:1px solid var(--line-strong);background:var(--bg);line-height:1.6}
@@ -742,7 +745,7 @@ function viewHome(){
         <a class="btn primary" href="#upload">${ICON.upload.replace('width="24" height="24"','width="18" height="18"')} Загрузить конспект</a>
         <a class="btn ghost" href="#study-physics">Попробовать на примере</a>
       </div>
-      <p class="fine">PDF, DOCX, TXT, Markdown или фото страниц тетради</p>
+      <p class="fine">Фото страниц тетради (JPG, PNG) или вставленный текст</p>
     </div>
     <div class="demo">
       <div class="stack one" aria-hidden="true"></div><div class="stack two" aria-hidden="true"></div>
@@ -767,7 +770,7 @@ function viewHome(){
   <section class="section">
     <div class="section-head"><h2>Как это работает</h2></div>
     <ol class="steps">
-      <li><h3>Загрузите конспект</h3><p>Файл с компьютера, фото тетради или текст, вставленный вручную.</p></li>
+      <li><h3>Загрузите конспект</h3><p>Фото тетради или текст, вставленный вручную.</p></li>
       <li><h3>Выберите вопросы</h3><p>Отметьте нужные виды вопросов и укажите, сколько каждого вида нужно.</p></li>
       <li><h3>Повторяйте</h3><p>Ошибки возвращаются в начало следующей сессии, а прогресс виден в личном кабинете.</p></li>
     </ol>
@@ -1011,45 +1014,56 @@ function renderResults(){
 }
 
 const MAX_PER_TYPE = 50, MAX_TOTAL = 250;
-const U = {tab:'file', file:null, fileObj:null, text:'', name:'', subject:'Физика',
+const MAX_FILES = 10, MAX_FILE_BYTES = 20*1024*1024;
+const FILE_ACCEPT = '.jpg,.jpeg,.jpe,.png,image/jpeg,image/png';
+const IMAGE_EXT_RE = /\.(jpe?g|jpe|png)$/i;
+const U = {tab:'file', files:[], text:'', name:'', subject:'Физика',
   on:{def:true,choice:true,stmt:true,tf:true,yn:true}, n:{def:6,choice:5,stmt:3,tf:4,yn:3},
   level:'mid', phase:'form', step:0, made:null, short:[]};
-const STAGES = ['Загружаем файл','Читаем текст конспекта','Находим термины и определения','Составляем вопросы и варианты ответов','Собираем колоду'];
+const STAGES = ['Загружаем файлы','Читаем текст конспекта','Находим термины и определения','Составляем вопросы и варианты ответов','Собираем колоду'];
 let procTimer = null;
-const sourceOk = () => U.tab==='file' ? !!U.file : U.text.trim().length>=100;
+const sourceOk = () => U.tab==='file' ? U.files.length>0 : U.text.trim().length>=100;
+const firstFileStem = () => U.files.length ? U.files[0].name.replace(/\.[^.]+$/,'') : '';
+const filesLabel = () => U.files.length===1 ? U.files[0].name : U.files.length+' '+plural(U.files.length,'файл','файла','файлов');
 const canGenerate = () => sourceOk() && totalOf(U)>0;
 
 function viewUpload(){
   if(U.phase==='processing') return viewProcessing();
   if(U.phase==='done') return viewDone();
-  const ext = U.file ? (U.file.name.split('.').pop() || 'file').slice(0,4) : '';
-  const fileBlock = U.file
-    ? `<div class="file-card">
-        <div class="file-row"><span class="ext">${esc(ext)}</span><span class="name"><b>${esc(U.file.name)}</b><span>${fmtSize(U.file.size)} · готов к обработке</span></span>
-        <button type="button" class="x-btn" data-action="remove-file" aria-label="Убрать файл">${ICON.x}</button></div>
-        <label class="btn soft sm" for="fileInput">Выбрать другой файл</label>
-        <input type="file" id="fileInput" hidden accept=".pdf,.doc,.docx,.txt,.md,.jpg,.jpeg,.png">
+  const fileRows = U.files.map((f,i)=>{
+    const ext = (f.name.split('.').pop() || 'file').slice(0,4);
+    return `<div class="file-row"><span class="ext">${esc(ext)}</span><span class="name"><b>${esc(f.name)}</b><span>${fmtSize(f.size)} · готов к обработке</span></span>
+        <button type="button" class="x-btn" data-action="remove-file" data-index="${i}" aria-label="Убрать файл ${esc(f.name)}">${ICON.x}</button></div>`;
+  }).join('');
+  const fileBlock = U.files.length
+    ? `<div class="file-card" id="drop">
+        <div class="file-list">${fileRows}</div>
+        <div class="file-actions">
+          ${U.files.length < MAX_FILES ? '<label class="btn soft sm" for="fileInput">Добавить ещё фото</label>' : ''}
+          <span class="fine">${U.files.length} из ${MAX_FILES} · можно перетащить фото сюда</span>
+        </div>
+        <input type="file" id="fileInput" hidden multiple accept="${FILE_ACCEPT}">
       </div>`
     : `<label class="drop" id="drop" for="fileInput">
         <span class="drop-icon">${ICON.upload}</span>
-        <b>Перетащите конспект сюда</b>
-        <span>или <u>выберите файл</u> на устройстве</span>
-        <span class="fine">PDF, DOCX, TXT, MD, JPG, PNG · до 20 МБ</span>
+        <b>Перетащите фото конспекта сюда</b>
+        <span>или <u>выберите фото</u> на устройстве</span>
+        <span class="fine">Только фото: JPG, PNG · до 20 МБ каждое · до ${MAX_FILES} фото</span>
       </label>
-      <input type="file" id="fileInput" hidden accept=".pdf,.doc,.docx,.txt,.md,.jpg,.jpeg,.png">`;
+      <input type="file" id="fileInput" hidden multiple accept="${FILE_ACCEPT}">`;
   const textBlock = `<textarea id="noteText" aria-label="Текст конспекта" placeholder="Вставьте текст конспекта. Например: «Момент силы — физическая величина, равная произведению силы на её плечо…»">${esc(U.text)}</textarea>
     <div class="ta-foot"><span id="charCount">${U.text.length} ${plural(U.text.length,'символ','символа','символов')}</span><span>Минимум 100 символов</span></div>`;
   return `
   <section class="page-head">
     <p class="eyebrow">Новая колода</p>
     <h1>Загрузите конспект</h1>
-    <p class="lead">Файл, фото тетради или текст. Ниже выберите, какие вопросы и в каком количестве из него сделать.</p>
+    <p class="lead">Фото тетради или текст. Ниже выберите, какие вопросы и в каком количестве из него сделать.</p>
   </section>
   <div class="upload">
     <div class="col">
       <div class="panel">
         <div class="seg" role="tablist" aria-label="Способ загрузки">
-          <button type="button" role="tab" aria-selected="${U.tab==='file'}" data-action="tab" data-tab="file">Файл</button>
+          <button type="button" role="tab" aria-selected="${U.tab==='file'}" data-action="tab" data-tab="file">Фото</button>
           <button type="button" role="tab" aria-selected="${U.tab==='text'}" data-action="tab" data-tab="text">Вставить текст</button>
         </div>
         ${U.tab==='file' ? fileBlock : textBlock}
@@ -1057,7 +1071,7 @@ function viewUpload(){
     </div>
     <form class="panel settings" id="settings" novalidate>
       <div class="field"><label class="label" for="deckName">Название колоды</label>
-        <input type="text" id="deckName" value="${esc(U.name)}" placeholder="${U.file ? esc(U.file.name.replace(/\.[^.]+$/,'')) : 'Например, Динамика вращения'}"></div>
+        <input type="text" id="deckName" value="${esc(U.name)}" placeholder="${U.files.length ? esc(firstFileStem()) : 'Например, Динамика вращения'}"></div>
       <div class="field"><label class="label" for="subject">Предмет</label>
         <select id="subject">${SUBJECTS.map(s=>`<option${s===U.subject?' selected':''}>${s}</option>`).join('')}</select></div>
       <div class="field"><span class="label">Виды вопросов и количество</span>
@@ -1079,7 +1093,7 @@ function viewUpload(){
 }
 
 function viewProcessing(){
-  const src = U.tab==='file' && U.file ? U.file.name : 'вставленного текста';
+  const src = U.tab==='file' && U.files.length ? filesLabel() : 'вставленного текста';
   return `<section class="process">
     <p class="eyebrow">Обработка</p>
     <h1 style="font-size:clamp(28px,4vw,38px)">Собираем ${cardsWord(totalOf(U))}</h1>
@@ -1132,22 +1146,32 @@ function demoCardsForUpload(){
 }
 
 async function finishGeneration(){
-  const stem = U.file ? U.file.name.replace(/\.[^.]+$/,'') : '';
-  const title = U.name.trim() || stem || 'Новый конспект';
-  const source = U.tab==='file' && U.file ? U.file.name : 'вставленный текст';
+  const useFiles = U.tab==='file' && U.files.length > 0;
+  const title = U.name.trim() || (useFiles ? firstFileStem() : '') || 'Новый конспект';
+  const source = useFiles ? U.files.map(f=>f.name).join(', ') : 'вставленный текст';
   const counts = {}; TYPES.forEach(t=>counts[t] = U.on[t] ? U.n[t] : 0);
 
   try {
-    let finalText = U.text; 
+    let finalText = U.text;
 
-    if (U.tab === 'file' && U.fileObj) {
-      toast('Распознаем текст (OCR)...');
-      const fd = new FormData();
-      fd.append('file', U.fileObj);
-      
-      const ocrRes = await api('POST', '/api/ocr', fd, true);
-      finalText = ocrRes.text;
-      if (!finalText) throw new Error('OCR вернул пустой текст');
+    if (useFiles) {
+      // Файлы распознаются по одному (бэкенд принимает один файл за запрос),
+      // затем тексты объединяются в один конспект.
+      const parts = [];
+      for (let i = 0; i < U.files.length; i++) {
+        const f = U.files[i];
+        toast(U.files.length > 1
+          ? `Распознаем текст (OCR): файл ${i+1} из ${U.files.length}...`
+          : 'Распознаем текст (OCR)...');
+        const fd = new FormData();
+        fd.append('file', f.obj);
+        let ocrRes;
+        try { ocrRes = await api('POST', '/api/ocr', fd, true); }
+        catch(err){ throw new Error(U.files.length > 1 ? `${f.name}: ${err.message}` : err.message); }
+        if (!ocrRes.text || !ocrRes.text.trim()) throw new Error(`OCR вернул пустой текст${U.files.length > 1 ? ' для файла '+f.name : ''}`);
+        parts.push(U.files.length > 1 ? `=== ${f.name} ===\n${ocrRes.text.trim()}` : ocrRes.text);
+      }
+      finalText = parts.join('\n\n');
     }
 
     toast('Генерируем карточки через ИИ...');
@@ -1175,19 +1199,32 @@ async function finishGeneration(){
   
   if((location.hash || '#home').slice(1)==='upload') render(false);
 }
-function setFile(f){
-  if(!/\.(pdf|docx?|txt|md|jpe?g|png)$/i.test(f.name)){ toast('Этот формат не подходит. Загрузите PDF, DOCX, TXT, MD или изображение.'); return; }
-  if(f.size > 20*1024*1024){ toast('Файл больше 20 МБ. Разделите конспект на части.'); return; }
-  U.file = {name:f.name, size:f.size};
-  U.fileObj = f;
-  render(false);
+function addFiles(list){
+  const incoming = Array.from(list || []);
+  if(!incoming.length) return;
+  let added = 0, badType = 0, tooBig = 0, dup = 0, overLimit = 0;
+  incoming.forEach(f=>{
+    if(!IMAGE_EXT_RE.test(f.name) || (f.type && !/^image\/(jpeg|png)$/.test(f.type))){ badType++; return; }
+    if(f.size > MAX_FILE_BYTES){ tooBig++; return; }
+    if(U.files.some(x=>x.name===f.name && x.size===f.size && x.lastModified===f.lastModified)){ dup++; return; }
+    if(U.files.length >= MAX_FILES){ overLimit++; return; }
+    U.files.push({name:f.name, size:f.size, lastModified:f.lastModified, obj:f});
+    added++;
+  });
+  const problems = [];
+  if(badType) problems.push(`${badType} — не фото (нужен JPG или PNG)`);
+  if(tooBig) problems.push(`${tooBig} — больше 20 МБ`);
+  if(dup) problems.push(`${dup} — уже добавлено`);
+  if(overLimit) problems.push(`${overLimit} — превышен лимит в ${MAX_FILES} файлов`);
+  if(problems.length) toast('Пропущено: ' + problems.join('; '));
+  if(added) render(false);
 }
 
 function updateGenState(){
   const b=$('#genBtn'), h=$('#genHint'); if(!b) return;
   b.disabled = !canGenerate();
   const n = totalOf(U);
-  h.textContent = !sourceOk() ? (U.tab==='file'?'Сначала добавьте файл конспекта.':'Вставьте хотя бы 100 символов текста.')
+  h.textContent = !sourceOk() ? (U.tab==='file'?'Сначала добавьте фото конспекта.':'Вставьте хотя бы 100 символов текста.')
     : n===0 ? 'Отметьте хотя бы один вид вопросов.'
     : `Будет ${cardsWord(n)}.`;
   const tot = $('#upTotal'); if(tot && document.activeElement!==tot) tot.value = n;
@@ -1204,11 +1241,11 @@ function distribute(total){
 
 function bindUpload(){
   const fi=$('#fileInput'), drop=$('#drop'), ta=$('#noteText'), form=$('#settings');
-  if(fi) fi.addEventListener('change', ()=>{ if(fi.files[0]) setFile(fi.files[0]); });
+  if(fi) fi.addEventListener('change', ()=>{ const picked=Array.from(fi.files); fi.value=''; addFiles(picked); });
   if(drop){
     ['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('is-over');}));
     ['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('is-over');}));
-    drop.addEventListener('drop',e=>{ const f=e.dataTransfer && e.dataTransfer.files[0]; if(f) setFile(f); });
+    drop.addEventListener('drop',e=>{ if(e.dataTransfer) addFiles(e.dataTransfer.files); });
   }
   if(ta) ta.addEventListener('input', ()=>{
     U.text = ta.value; const n=U.text.length;
@@ -1478,9 +1515,9 @@ document.addEventListener('click', async e=>{
       location.hash = 'library';
     }
     else if(act==='tab'){ U.tab=a.dataset.tab; render(false); }
-    else if(act==='remove-file'){ U.file=null; U.fileObj=null; render(false); }
+    else if(act==='remove-file'){ U.files.splice(parseInt(a.dataset.index,10), 1); render(false); }
     else if(act==='cancel'){ clearInterval(procTimer); U.phase='form'; render(false); }
-    else if(act==='reset'){ Object.assign(U,{file:null,fileObj:null,text:'',name:'',phase:'form',step:0,made:null,short:[]}); render(false); }
+    else if(act==='reset'){ Object.assign(U,{files:[],text:'',name:'',phase:'form',step:0,made:null,short:[]}); render(false); }
     else if(act==='reset-arm'){ resetArmed=true; render(false); }
     else if(act==='reset-cancel'){ resetArmed=false; render(false); }
     else if(act==='reset-stats'){

@@ -275,9 +275,15 @@ async def login(data: UserLogin, db: AsyncSession = Depends(get_db)):
         "name": user.name, "directions": json.loads(user.directions)
     }}
 
+ALLOWED_PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".jpe", ".png"}
+
 @app.post("/api/ocr")
 async def process_ocr(file: UploadFile = File(...)):
-    temp_path = f"temp_{uuid.uuid4()}_{file.filename}"
+    # Принимаем только фото (JPG/PNG); проверка дублирует ограничение на фронтенде.
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in ALLOWED_PHOTO_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Допустимы только фото в формате JPG или PNG")
+    temp_path = f"temp_{uuid.uuid4()}{ext}"
     with open(temp_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
     
