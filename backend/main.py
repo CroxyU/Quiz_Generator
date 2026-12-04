@@ -179,13 +179,13 @@ class SetResponse(BaseModel):
 #     llm_client = None
 # else:
 #     llm_client = OpenAI(api_key=SILICONFLOW_API_KEY, base_url="https://api.siliconflow.com/v1")
-QWEN_API_KEY = os.getenv("GROQ_API_KEY")
+QWEN_API_KEY = os.getenv("CLAUDE_API_KEY")
 if not QWEN_API_KEY:
     print("\nВНИМАНИЕ: Ключ QWEN_API_KEY не найден в .env!")
     print("Генерация карточек работать не будет.\n")
     llm_client = None
 else:
-    llm_client = OpenAI(api_key=QWEN_API_KEY, base_url="https://api.groq.com/openai/v1")
+    llm_client = OpenAI(api_key=QWEN_API_KEY, base_url="https://vclaude.ru/v1")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -700,15 +700,13 @@ async def generate_set_from_text(request: Request, db: AsyncSession = Depends(ge
 
         try:
             response = llm_client.chat.completions.create(
-                model="openai/gpt-oss-120b",
+                model="claude-sonnet-5",
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": current_user_prompt}
                 ],
                 response_format=response_format,
                 temperature=0,
-                max_completion_tokens=900,
-                reasoning_effort="low"
                 # reasoning_format удалён: GPT-OSS через этот вызов его не принимает.
             )
 

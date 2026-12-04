@@ -20,7 +20,7 @@ from openai import OpenAI
 load_dotenv(find_dotenv())
 
 OCR_SPACE_API_KEY: Optional[str] = os.getenv("OCR_SPACE_API_KEY")
-QWEN_API_KEY: Optional[str] = os.getenv("GROQ_API_KEY")
+QWEN_API_KEY: Optional[str] = os.getenv("CLAUDE_API_KEY")
 
 
 # ============================================================
@@ -130,10 +130,10 @@ def clean_ocr_text(ocr_text: str) -> str:
     try:
         client = OpenAI(
             api_key=QWEN_API_KEY,
-            base_url="https://api.groq.com/openai/v1",
+            base_url="https://vclaude.ru/v1",
         )
         response = client.chat.completions.create(
-            model="openai/gpt-oss-120b",
+            model="claude-sonnet-5",
             messages=[
                 {"role": "system", "content": "Исправь опечатки OCR. Верни только текст , без комментариев."},
                 {"role": "user", "content": ocr_text},
