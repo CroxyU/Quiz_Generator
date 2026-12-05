@@ -1676,6 +1676,12 @@ function saveDraft(){
   }catch(e){}
 }
 function clearDraft(){ try{ sessionStorage.removeItem(DRAFT_KEY); }catch(e){} }
+// Возвращает мастер создания колоды к пустой форме.
+function resetUpload(){
+  Object.assign(U,{files:[],moreFiles:[],moreText:'',text:'',topic:'',name:'',folder:'',reviewText:'',material:'',materialDirty:false,
+    graph:null,capacity:null,srcLabel:'',phase:'form',job:'analyze',step:0,sub:0,note:'',error:'',made:null,short:[],doneSeen:false});
+  clearDraft();
+}
 function restoreDraft(){
   try{
     const d = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null');
@@ -2499,7 +2505,13 @@ async function render(scroll){
   if(!/^(study|quiz|review)(-|$)/.test(h)){ persistSession(); S = null; }   // ушли из квиза досрочно — ответы сохраняем
 
   if(h==='library'){ await loadSets(); if(seq!==renderSeq) return; html = viewLibrary(); }
-  else if(h==='upload') html = viewUpload();
+  else if(h==='upload'){
+    // Экран «Готово» уже был показан — при новом заходе начинаем с чистой формы, а не с прошлой колоды.
+    // Если колода дошла, пока пользователь был на другой странице, экран ещё не виден и сохраняется.
+    if(U.phase==='done' && U.doneSeen && !sameRoute) resetUpload();
+    U.doneSeen = U.phase==='done';
+    html = viewUpload();
+  }
   else if(h==='profile'){ const st = await getStats(); if(seq!==renderSeq) return; html = viewProfile(st); }
   else if(h==='auth' || h==='register'){ html = viewHome(); nav='home'; }
   else if(h.startsWith('deck-')){
@@ -2649,11 +2661,7 @@ document.addEventListener('click', async e=>{
     else if(act==='plan-back'){ Object.assign(U, {phase:'form', graph:null, capacity:null, material:'', materialDirty:false, error:'', moreFiles:[], moreText:''}); clearDraft(); render(true); }
     else if(act==='remove-more-file'){ U.moreFiles.splice(parseInt(a.dataset.index,10), 1); refreshPlanMaterial(); }
     else if(act==='review-back'){ Object.assign(U,{phase:'form', step:0, note:''}); render(true); }
-    else if(act==='reset'){
-      Object.assign(U,{files:[],moreFiles:[],moreText:'',text:'',topic:'',name:'',folder:'',reviewText:'',material:'',materialDirty:false,
-        graph:null,capacity:null,srcLabel:'',phase:'form',job:'analyze',step:0,sub:0,note:'',error:'',made:null,short:[]});
-      clearDraft(); render(false);
-    }
+    else if(act==='reset'){ resetUpload(); render(false); }
     else if(act==='copy-shared'){
       if(!SHARED) return;
       if(!ME){

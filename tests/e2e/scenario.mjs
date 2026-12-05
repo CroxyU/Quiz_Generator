@@ -205,7 +205,16 @@ try {
   const done = await text('.process');
   check('экран «Готово»: 20 карточек и карта из 25 понятий', /20 карточек/.test(done) && new RegExp(`${size1.nodes} понятий и ${size1.edges} связей`).test(done), done);
 
-  await click('a[href^="#deck-"]');
+  // Экран «Готово» уже показан: при следующем заходе на «Загрузить конспект» должна быть пустая форма, а не прошлая колода.
+  await go('library');
+  await waitFor(`document.querySelector('a[href^="#deck-sv"]')`, 'библиотека после создания колоды');
+  await go('upload');
+  await waitFor(`document.querySelector('.seg[role=tablist]') || document.querySelector('[data-action=reset]')`, 'страница создания после перехода');
+  check('повторный заход на «Загрузить конспект» открывает пустую форму, а не прошлую колоду',
+    (await count('.seg[role=tablist]')) === 1 && (await count('[data-action=reset]')) === 0, await text('.view'));
+  await go('library');
+  await waitFor(`document.querySelector('a[href^="#deck-sv"]')`, 'библиотека');
+  await click('a[href^="#deck-sv"]');
   await waitFor(`document.querySelector('.deck-head h1')?.textContent==='Колода А'`, 'страница колоды А');
   const DECK_A = (await ev(`location.hash`)).replace('#deck-', '');
   check('колода А: 20 карточек, прогресс 0 из 20', (await cardsInList()) === 20 && /выучено 0 из 20/.test(await text('.progress-line')));
