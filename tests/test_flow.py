@@ -101,6 +101,27 @@ class AnalyzeApiTests(ApiTestCase):
         r, sdk = self.analyze(headers, {"text": LONG_TEXT}, {"graph": graph(10, 8)}, {"graph": graph(10, 8)})
         self.assertEqual((r.status_code, len(r.json()["graph"]["edges"])), (200, 8))   # лучше такой граф, чем ошибка
 
+    def test_sparse_graph_is_kept_when_repair_attempt_returns_garbage(self):
+        """Валидный, но разреженный граф первой попытки не пропадает, если исправляющая попытка не вернула JSON."""
+        _, headers = self.register()
+        r, sdk = self.analyze(headers, {"text": LONG_TEXT}, {"graph": graph(10, 8)}, "Вот исправленный граф без JSON")
+        self.assertEqual((r.status_code, len(r.json()["graph"]["edges"])), (200, 8))
+        self.assertEqual(len(sdk.calls), 2)
+
+    def test_repair_attempt_may_wrap_json_in_fences_or_prose(self):
+        _, headers = self.register()
+        fenced = "```json\n" + json.dumps({"graph": graph(10, 16)}) + "\n```"
+        r, _ = self.analyze(headers, {"text": LONG_TEXT}, {"graph": graph(10, 8)}, fenced)
+        self.assertEqual((r.status_code, len(r.json()["graph"]["edges"])), (200, 16))
+        chatty = "Конечно! Вот граф:\n" + json.dumps({"graph": graph(10, 17)}) + "\nНадеюсь, подойдёт."
+        r, _ = self.analyze(headers, {"text": LONG_TEXT}, {"graph": graph(10, 8)}, chatty)
+        self.assertEqual((r.status_code, len(r.json()["graph"]["edges"])), (200, 17))
+
+    def test_broken_structure_twice_still_fails(self):
+        _, headers = self.register()
+        r, _ = self.analyze(headers, {"text": LONG_TEXT}, {"graph": {"nodes": [], "edges": []}}, "не JSON")
+        self.assertEqual(r.status_code, 502)
+
     def test_topic_mode_returns_generated_summary_as_text(self):
         _, headers = self.register()
         summary = "# Механика\n" + "слово " * 300

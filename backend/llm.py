@@ -426,6 +426,22 @@ class ProgressTracker:
 
 # ------------------------------------------------------------- запрос к модели
 
+def _load_json(text: str) -> Any:
+    """Разбирает ответ модели. В режиме json_object модели иногда оборачивают JSON в ```json … ``` или
+    добавляют фразу до/после него — тогда берём фрагмент от первой «{» до последней «}»."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                return json.loads(text[start:end + 1])
+            except json.JSONDecodeError:
+                pass
+        print(f"LLM: ответ не является JSON, начало ответа: {text[:200]!r}")
+        raise exc
+
+
 async def _ask_model(
     llm: LLMClient,
     *,
@@ -445,6 +461,7 @@ async def _ask_model(
     """
     max_attempts = 2
     repair_message = ""
+    fallback = None   # результат, годный по структуре, но не прошедший мягкие проверки (например, плотность графа)
 
     for attempt in range(max_attempts):
         is_last = attempt == max_attempts - 1
@@ -472,7 +489,16 @@ async def _ask_model(
                 raise GenerationTooLong("Ответ модели оказался слишком длинным.")
             if not completion.text.strip():
                 raise InvalidGenerationOutput("Модель вернула пустой ответ")
-            return parse(json.loads(completion.text), is_last)
+            data = _load_json(completion.text)
+            try:
+                return parse(data, is_last)
+            except InvalidGenerationOutput:
+                if not is_last:
+                    try:
+                        fallback = parse(data, True)   # смягчённый разбор: запомним на случай, если повтор не удастся
+                    except InvalidGenerationOutput:
+                        pass
+                raise
 
         except GenerationTooLong:
             raise GenerationFailed(
@@ -500,6 +526,9 @@ async def _ask_model(
                 continue
 
             print(f"Ошибка генерации LLM: {exc!r}")
+            if is_format_problem and fallback is not None:
+                print("LLM: исправляющая попытка не удалась, используется результат первой попытки.")
+                return fallback
             if isinstance(exc, (InvalidGenerationOutput, json.JSONDecodeError)):
                 raise GenerationFailed(502, "ИИ дважды вернул результат неверной структуры. Попробуйте ещё раз.")
             if isinstance(exc, LLMBadRequest):
