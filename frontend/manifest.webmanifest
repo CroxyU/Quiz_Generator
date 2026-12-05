@@ -1,0 +1,16 @@
+{
+  "name": "Шалфей — карточки из конспектов",
+  "short_name": "Шалфей",
+  "description": "Превращает фото конспектов в карточки и карту знаний; помогает повторять по расписанию.",
+  "lang": "ru",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F1FAEE",
+  "theme_color": "#588157",
+  "icons": [
+    {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/static/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}

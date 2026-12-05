@@ -15,12 +15,13 @@ from typing import Optional
 
 import requests
 from dotenv import load_dotenv, find_dotenv
-from openai import OpenAI
 
 load_dotenv(find_dotenv())
 
+from ai.llm_client import LLMError, llm  # noqa: E402
+from backend.prompts import OCR_CLEAN_SYSTEM_PROMPT  # noqa: E402
+
 OCR_SPACE_API_KEY: Optional[str] = os.getenv("OCR_SPACE_API_KEY")
-QWEN_API_KEY: Optional[str] = os.getenv("CLAUDE_API_KEY")
 
 
 # ============================================================
@@ -122,27 +123,22 @@ def clean_ocr_text(ocr_text: str) -> str:
     """
     Прогоняет сырой OCR-текст через LLM для исправления опечаток.
     При отсутствии ключа или сбое — возвращает исходный текст (graceful degradation).
+    Сам вызов ИИ и тексты запроса — в ai/llm_client.py и backend/prompts.py.
     """
-    if not QWEN_API_KEY:
-        print("⚠️  Нет ключа Qwen — возвращаем сырой OCR-текст")
+    if not llm.configured:
+        print("⚠️  ИИ-сервис не настроен — возвращаем сырой OCR-текст")
         return ocr_text
 
     try:
-        client = OpenAI(
-            api_key=QWEN_API_KEY,
-            base_url="https://vclaude.ru/v1",
-        )
-        response = client.chat.completions.create(
-            model="claude-sonnet-5",
-            messages=[
-                {"role": "system", "content": "Исправь опечатки OCR. Верни только текст , без комментариев."},
+        completion = llm.complete_sync(
+            [
+                {"role": "system", "content": OCR_CLEAN_SYSTEM_PROMPT},
                 {"role": "user", "content": ocr_text},
             ],
             reasoning_effort="medium",
         )
-        cleaned = response.choices[0].message.content or ""
-        return cleaned.strip() or ocr_text
-    except Exception as e:
+        return completion.text.strip() or ocr_text
+    except LLMError as e:
         # Не фатально — возвращаем сырой текст, но логируем
         print(f"⚠️  Ошибка LLM-очистки: {e}")
         return ocr_text

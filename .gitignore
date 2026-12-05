@@ -27,7 +27,10 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
+# Локальные базы данных (содержат email и хэши паролей — не коммитить)
 education.db
+*.db
+*.sqlite3
 # PyInstaller
 #   Usually these files are written by a python script from a template
 #   before PyInstaller builds the exe, so as to inject date/other infos into it.
@@ -220,3 +223,4 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+.env.example
