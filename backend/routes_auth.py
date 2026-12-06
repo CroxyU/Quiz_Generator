@@ -1,9 +1,10 @@
 """Аккаунт: регистрация, вход, профиль, смена и сброс пароля, удаление, экспорт, отписка от писем."""
+import base64
 import json
 from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
@@ -16,13 +17,17 @@ from .db import Card, CardStat, FlashcardSet, PasswordReset, StudySession, User,
 from .deps import (
     DEFAULT_SETTINGS, enforce_limit, get_current_user, loads, normalize_settings, user_payload,
 )
+from .images import ImageError, make_avatar
 from .security import (
     DUMMY_PASSWORD_HASH, EMAIL_RE, LIMITS, MAX_PASSWORD_BYTES, USERNAME_RE, client_ip,
-    create_access_token, hash_token, limiter, new_secret_token, pwd_context,
+    create_access_token, hash_token, limiter, new_secret_token, pwd_context, sniff_image,
     verify_unsubscribe_signature,
 )
 
 router = APIRouter()
+
+MAX_AVATAR_BYTES = 5 * 1024 * 1024
+AVATAR_KINDS = ("jpeg", "png", "webp")
 
 FORGOT_MESSAGE = "Если такой email зарегистрирован, мы отправили на него письмо со ссылкой для сброса пароля."
 
@@ -75,6 +80,7 @@ class UserResponse(BaseModel):
     username: str
     email: str
     name: Optional[str]
+    avatar: Optional[str] = None
     directions: List[str]
     settings: Dict[str, Any]
 
@@ -204,6 +210,35 @@ async def patch_me(payload: PatchMe, db: AsyncSession = Depends(get_db), user: U
     return user_payload(user)
 
 
+@router.post("/api/me/avatar")
+async def upload_avatar(
+    file: UploadFile = File(...), db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
+):
+    """Загружает или заменяет фото профиля. Принимаются JPG, PNG и WebP до 5 МБ; хранится квадрат 256×256."""
+    enforce_limit("avatar_user", user.id)
+    data = await file.read(MAX_AVATAR_BYTES + 1)
+    if len(data) > MAX_AVATAR_BYTES:
+        raise HTTPException(status_code=413, detail="Фото больше 5 МБ. Выберите файл поменьше.")
+    # Тип определяем по содержимому: имя файла и Content-Type задаёт клиент.
+    if sniff_image(data) not in AVATAR_KINDS:
+        raise HTTPException(status_code=400, detail="Подходят только фото в формате JPG, PNG или WebP")
+    try:
+        jpeg = await run_in_threadpool(make_avatar, data)
+    except ImageError:
+        raise HTTPException(status_code=400, detail="Не удалось прочитать изображение. Возможно, файл повреждён.")
+    user.avatar = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+    await db.commit()
+    return user_payload(user)
+
+
+@router.delete("/api/me/avatar")
+async def delete_avatar(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Удаляет фото профиля — снова показывается заглушка с первой буквой имени."""
+    user.avatar = None
+    await db.commit()
+    return user_payload(user)
+
+
 # ---------------------------------------------------- пароль и удаление
 
 @router.post("/api/auth/change-password", response_model=TokenResponse)
@@ -326,7 +361,7 @@ async def export_my_data(db: AsyncSession = Depends(get_db), user: User = Depend
 
     data = {
         "exported_at": iso(utcnow()),
-        "user": {"username": user.username, "email": user.email, "name": user.name,
+        "user": {"username": user.username, "email": user.email, "name": user.name, "avatar": user.avatar,
                  "settings": normalize_settings(loads(user.settings, {})), "created_at": iso(user.created_at)},
         "decks": [{
             "title": s.title, "subject": s.subject, "source": s.source, "difficulty": s.difficulty,

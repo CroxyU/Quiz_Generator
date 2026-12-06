@@ -23,6 +23,7 @@ from .db import ROOT_DIR, engine, init_db  # noqa: E402
 
 FRONTEND_DIR = ROOT_DIR / "frontend"
 OCR_BODY_LIMIT = 21 * 1024 * 1024   # одно фото до 20 МБ + служебные поля формы
+AVATAR_BODY_LIMIT = 6 * 1024 * 1024  # фото профиля до 5 МБ + служебные поля формы
 JSON_BODY_LIMIT = 1024 * 1024       # все остальные запросы
 
 
@@ -58,7 +59,9 @@ class BodySizeLimitMiddleware:
         if scope["type"] != "http" or scope["method"] not in ("POST", "PUT", "PATCH", "DELETE"):
             return await self.app(scope, receive, send)
 
-        limit = OCR_BODY_LIMIT if scope["path"] == "/api/ocr" else JSON_BODY_LIMIT
+        path = scope["path"]
+        limit = (OCR_BODY_LIMIT if path == "/api/ocr"
+                 else AVATAR_BODY_LIMIT if path == "/api/me/avatar" else JSON_BODY_LIMIT)
         declared = dict(scope["headers"]).get(b"content-length")
         if declared and declared.isdigit() and int(declared) > limit:
             return await self._reject(scope, receive, send, limit)

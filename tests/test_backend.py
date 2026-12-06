@@ -237,6 +237,7 @@ class SecurityUnitTests(unittest.TestCase):
     def test_sniff_image(self):
         self.assertEqual(security.sniff_image(PNG), "png")
         self.assertEqual(security.sniff_image(b"\xff\xd8\xff\xe0abc"), "jpeg")
+        self.assertEqual(security.sniff_image(make_image("WEBP")), "webp")
         self.assertIsNone(security.sniff_image(b"%PDF-1.7"))
         self.assertIsNone(security.sniff_image(b"<svg onload=alert(1)>"))
 
@@ -273,6 +274,42 @@ class AuthTests(ApiTestCase):
         self.assertEqual(r.json()["settings"], {**DEFAULT_SETTINGS, "goal": 50, "shuffle": False})
         r = self.client.patch("/api/me", headers=headers, json={"settings": {"goal": 99999}})
         self.assertEqual(r.json()["settings"]["goal"], 50)  # некорректное значение игнорируется
+
+    def test_avatar_upload_replace_delete(self):
+        import base64
+        import io
+        from PIL import Image
+        _, headers = self.register()
+        self.assertIsNone(self.client.get("/api/me", headers=headers).json()["avatar"])   # по умолчанию — заглушка
+
+        def upload(data, name="a.png"):
+            return self.client.post("/api/me/avatar", headers=headers, files={"file": (name, data, "image/png")})
+
+        r = upload(make_image("PNG", size=(400, 200), color=(10, 200, 30)))
+        self.assertEqual(r.status_code, 200)
+        first = r.json()["avatar"]
+        self.assertTrue(first.startswith("data:image/jpeg;base64,"))
+        img = Image.open(io.BytesIO(base64.b64decode(first.split(",", 1)[1])))
+        self.assertEqual((img.format, img.size), ("JPEG", (256, 256)))   # квадрат по центру
+        self.assertEqual(self.client.get("/api/me", headers=headers).json()["avatar"], first)
+
+        r = upload(make_image("WEBP", size=(300, 300), color=(200, 10, 10)), "b.webp")   # замена
+        self.assertEqual(r.status_code, 200)
+        self.assertNotEqual(r.json()["avatar"], first)
+
+        r = self.client.delete("/api/me/avatar", headers=headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(r.json()["avatar"])
+        self.assertIsNone(self.client.get("/api/me", headers=headers).json()["avatar"])
+
+    def test_avatar_rejects_bad_files(self):
+        _, headers = self.register()
+        post = lambda data: self.client.post("/api/me/avatar", headers=headers, files={"file": ("x.png", data, "image/png")})
+        self.assertEqual(post(b"GIF89a" + b"\x00" * 20).status_code, 400)            # не тот формат
+        self.assertEqual(post(make_image("JPEG")[:40]).status_code, 400)              # битый файл
+        self.assertEqual(post(b"\xff\xd8\xff" + b"\x00" * (5 * 1024 * 1024)).status_code, 413)
+        self.assertEqual(self.client.delete("/api/me/avatar").status_code, 401)
+        self.assertIsNone(self.client.get("/api/me", headers=headers).json()["avatar"])
 
     def test_validation_errors_are_plain_strings(self):
         for body in (
