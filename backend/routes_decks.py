@@ -241,7 +241,7 @@ async def process_ocr(file: UploadFile = File(...), user: User = Depends(get_cur
         raise HTTPException(status_code=413, detail="Файл больше 20 МБ. Уменьшите фото или разделите конспект.")
     # Тип определяем по содержимому: имя файла и Content-Type задаёт клиент и им можно манипулировать.
     kind = sniff_image(data)
-    if kind is None:
+    if kind not in ("jpeg", "png", "heic"):
         raise HTTPException(status_code=400, detail="Допустимы только фото в формате JPG, PNG или HEIC")
     if kind == "heic" and not HEIC_SUPPORTED:
         raise HTTPException(status_code=415, detail="Формат HEIC на сервере не поддерживается. Сохраните фото как JPG.")

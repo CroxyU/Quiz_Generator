@@ -392,7 +392,14 @@ function initials(){
   if(!n) return 'Я';
   return n.split(/\s+/).slice(0,2).map(w=>w[0]).join('').toUpperCase();
 }
-function syncAvatar(){ $('#topAvatar').textContent = initials(); }
+// Содержимое аватара: загруженное фото или, по умолчанию, заглушка с первыми буквами имени.
+function avatarInner(){
+  return ME && ME.avatar ? `<img src="${esc(ME.avatar)}" alt="">` : esc(initials());
+}
+function syncAvatar(){
+  $('#topAvatar').innerHTML = avatarInner();
+  $('#logoutBtn').hidden = !ME;   // выйти можно, только если вошли
+}
 syncAvatar();
 async function patchMe(payload, quiet){
   if(!ME) return;
@@ -558,9 +565,11 @@ function logout(redirect=true){
   TOKEN = '';
   try{ localStorage.removeItem(TOKEN_KEY); }catch(e){}
   ME = null; SERVER_SETS = []; SSTATS = {}; EXSTATS = {};
+  DB.settings.name = ''; save();   // иначе в шапке остались бы инициалы прежнего пользователя
   clearDraft();
   clearApiCache();
   updateNetBanner();
+  syncAvatar();
   if(redirect){ location.hash = 'auth'; render(true); }
 }
 
@@ -2284,7 +2293,7 @@ function viewProfile(st){
 
   return `
   <section class="profile-head">
-    <span class="avatar lg">${esc(initials())}</span>
+    <span class="avatar lg">${avatarInner()}</span>
     <div class="who"><h1>${esc((ME && ME.name) || 'Личный кабинет')}</h1>
       <span class="muted">Статистика ведётся с ${new Date(since).toLocaleDateString('ru-RU',{day:'numeric',month:'long',year:'numeric'})} · ${activeDays} ${plural(activeDays,'день','дня','дней')} с занятиями</span></div>
     <a class="btn primary" href="#upload">Загрузить конспект</a>
@@ -2331,8 +2340,23 @@ function viewProfile(st){
   </div>
   <div class="panel" style="margin-top:20px">
     <h2>Настройки</h2>
-    <div class="set-row"><label class="t" for="pName">Имя<small>Показывается в кабинете и на аватаре</small></label>
-      <input type="text" id="pName" value="${esc((ME && ME.name) || '')}" placeholder="Как к вам обращаться" style="max-width:260px"></div>
+    ${ME ? `<div class="set-row"><div class="t">Фото профиля<small>JPG, PNG или WebP до 5 МБ. Без фото показывается первая буква имени</small></div>
+      <div class="avatar-edit">
+        <span class="avatar" id="pAvatarPreview">${avatarInner()}</span>
+        <label class="btn soft sm" for="avatarInput">${ME.avatar ? 'Заменить' : 'Загрузить фото'}</label>
+        <input type="file" id="avatarInput" accept="image/jpeg,image/png,image/webp" hidden>
+        ${ME.avatar ? '<button type="button" class="btn ghost sm" id="avatarDelete">Удалить</button>' : ''}
+      </div></div>` : ''}
+    <div class="set-row"><div class="t" id="pNameLabel">Имя<small>Показывается в кабинете и на аватаре</small></div>
+      <div class="name-edit" id="pNameView">
+        <span class="name-text${ME && ME.name ? '' : ' muted'}" id="pNameText">${esc((ME && ME.name) || 'Не указано')}</span>
+        <button type="button" class="btn soft sm" id="pNameEdit">Изменить</button>
+      </div>
+      <form class="name-edit" id="pNameForm" novalidate hidden>
+        <input type="text" id="pName" value="${esc((ME && ME.name) || '')}" placeholder="Как к вам обращаться" maxlength="100" aria-labelledby="pNameLabel">
+        <button type="submit" class="btn primary sm" id="pNameSave">Сохранить</button>
+        <button type="button" class="btn ghost sm" id="pNameCancel">Отмена</button>
+      </form></div>
     <div class="set-row"><div class="t">Тема оформления<small>Системная следует настройке устройства</small></div>
       <div class="seg" role="radiogroup" aria-label="Тема оформления">
         <label><input type="radio" name="theme" value="light"${themeChoice()==='light'?' checked':''}>Светлая</label>
@@ -2383,12 +2407,57 @@ function viewProfile(st){
   </div>` : ''}`;
 }
 function bindProfile(){
-  $('#pName').addEventListener('change', async e=>{
-    DB.settings.name = e.target.value; save();
-    await patchMe({name:e.target.value});
-    render(false); toast('Имя сохранено');
+  // Имя: в обычном состоянии — текст и «Изменить»; по нажатию текст заменяется полем ввода
+  // с «Сохранить» (или Enter) и «Отмена» (или Esc). После сохранения/отмены — снова текст.
+  const nameView = $('#pNameView'), nameForm = $('#pNameForm'), nameText = $('#pNameText');
+  const nameInput = $('#pName'), nameEdit = $('#pNameEdit'), nameSave = $('#pNameSave');
+  const currentName = () => (ME && ME.name) || DB.settings.name || '';
+  const setNameEditing = on => {
+    nameView.hidden = on; nameForm.hidden = !on;
+    if(on){ nameInput.value = currentName(); nameInput.focus(); nameInput.select(); }
+    else{
+      const n = currentName();
+      nameText.textContent = n || 'Не указано'; nameText.classList.toggle('muted', !n);
+      nameEdit.focus();   // фокус не теряется: клавиатурой можно сразу продолжить
+    }
+  };
+  nameEdit.addEventListener('click', () => setNameEditing(true));
+  $('#pNameCancel').addEventListener('click', () => setNameEditing(false));
+  nameInput.addEventListener('keydown', e => { if(e.key === 'Escape'){ e.preventDefault(); setNameEditing(false); } });
+  nameForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    nameSave.disabled = true;
+    try{
+      const value = nameInput.value.trim();
+      if(ME) ME = await api('PATCH','/api/me',{name:value});
+      DB.settings.name = ME ? (ME.name || '') : value; save();
+      syncAvatar(); setNameEditing(false);
+      render(false);   // обновляет заголовок кабинета и большой аватар
+      toast('Имя сохранено');
+    }catch(ex){ toast(ex.message); nameSave.disabled = false; nameInput.focus(); }
   });
-  $('#pName').addEventListener('keydown', e=>{ if(e.key==='Enter') e.target.blur(); });
+
+  // Фото профиля: загрузка/замена и удаление. Ответ сервера — обновлённый профиль.
+  const avatarInput = $('#avatarInput');
+  if(avatarInput) avatarInput.addEventListener('change', async () => {
+    const file = avatarInput.files[0]; avatarInput.value = '';
+    if(!file) return;
+    if(file.type && !/^image\/(jpeg|png|webp)$/.test(file.type)){ toast('Подходят только фото в формате JPG, PNG или WebP'); return; }
+    if(file.size > 5 * 1024 * 1024){ toast('Фото больше 5 МБ. Выберите файл поменьше.'); return; }
+    const fd = new FormData(); fd.append('file', file);
+    try{
+      ME = await api('POST','/api/me/avatar', fd, true);
+      syncAvatar(); render(false); toast('Фото профиля обновлено');
+    }catch(ex){ toast(ex.message); }
+  });
+  const avatarDelete = $('#avatarDelete');
+  if(avatarDelete) avatarDelete.addEventListener('click', async () => {
+    avatarDelete.disabled = true;
+    try{
+      ME = await api('DELETE','/api/me/avatar');
+      syncAvatar(); render(false); toast('Фото профиля удалено');
+    }catch(ex){ toast(ex.message); avatarDelete.disabled = false; }
+  });
   $('#goal').addEventListener('change', async e=>{
     const v=+e.target.value;
     DB.settings.goal=v; save();

@@ -94,6 +94,7 @@ def clean_folder(raw: Any) -> Optional[str]:
 def user_payload(user: User) -> Dict[str, Any]:
     return {
         "id": user.id, "username": user.username, "email": user.email, "name": user.name,
+        "avatar": user.avatar or None,
         "directions": loads(user.directions, []), "settings": normalize_settings(loads(user.settings, {})),
     }
 

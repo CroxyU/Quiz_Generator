@@ -46,6 +46,8 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(100), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    # Фото профиля: маленький квадратный JPEG в виде data:-URL. None — показывается заглушка с первой буквой имени.
+    avatar: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     directions: Mapped[str] = mapped_column(Text, default="[]")
     settings: Mapped[str] = mapped_column(Text, default="{}")
     # Увеличивается при смене/сбросе пароля — все ранее выданные токены перестают действовать.
@@ -182,6 +184,7 @@ _COLUMN_MIGRATIONS = [
     ("users", "settings", "TEXT NOT NULL DEFAULT '{}'"),
     ("users", "token_version", "INTEGER NOT NULL DEFAULT 0"),
     ("users", "last_reminder_day", "VARCHAR(10)"),
+    ("users", "avatar", "TEXT"),
     ("sets", "summary", "TEXT"),
     ("sets", "folder", "VARCHAR(60)"),
     ("sets", "tags_json", "TEXT NOT NULL DEFAULT '[]'"),

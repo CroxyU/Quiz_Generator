@@ -180,6 +180,7 @@ LIMITS = {
     "forgot_email": (3, 3600),
     "shared_ip": (_int_env("LIMIT_SHARED_IP", 120), 600),            # просмотр публичных колод
     "copy_user": (30, 3600),                                         # копирование общих колод
+    "avatar_user": (_int_env("LIMIT_AVATAR_USER", 30), 3600),        # загрузка фото профиля
 }
 
 
@@ -201,11 +202,13 @@ HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"
 
 
 def sniff_image(data: bytes) -> Optional[str]:
-    """Определяет тип по содержимому, а не по имени файла: 'jpeg' | 'png' | 'heic' | None."""
+    """Определяет тип по содержимому, а не по имени файла: 'jpeg' | 'png' | 'webp' | 'heic' | None."""
     if data.startswith(b"\xff\xd8\xff"):
         return "jpeg"
     if data.startswith(PNG_SIGNATURE):
         return "png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
     # HEIC/HEIF (формат фото на iPhone): ISO-контейнер, «ftyp» + бренд в первых байтах
     if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in HEIF_BRANDS:
         return "heic"
