@@ -128,6 +128,62 @@ class GenerationLoopTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 429)
         self.assertEqual(len(client.calls), 1)
 
+    @staticmethod
+    def def_cards(start, n):
+        import json
+        return json.dumps({"cards": [{"type": "def", "q": f"Вопрос {i}", "a": "Ответ"} for i in range(start, start + n)]})
+
+    def run_def(self, client, count, **kw):
+        return self.run_gen(client, counts={"def": count}, with_graph=False, **kw)
+
+    def test_batches_accumulate_without_repeating_questions(self):
+        client = FakeLLM(self.def_cards(0, 10), self.def_cards(10, 5))
+        result = self.run_def(client, 15)
+        self.assertEqual(len(result.cards), 15)
+        self.assertIsNone(result.partial)
+        self.assertEqual(result.short, [])
+        self.assertEqual(len(client.calls), 2)
+        self.assertIn("Вопрос 0", client.calls[1]["messages"][1]["content"])   # уже готовые вопросы не повторять
+
+    def test_stops_after_more_than_two_errors_and_returns_partial(self):
+        # первая порция удалась; вторая трижды не прошла (в каждой попытке — ещё и исправляющий запрос)
+        client = FakeLLM(self.def_cards(0, 10), *["не JSON"] * 6, "unused")
+        with mock.patch("backend.llm.asyncio.sleep", new=mock.AsyncMock()):
+            result = self.run_def(client, 25)
+        self.assertEqual(len(result.cards), 10)
+        self.assertIn("10 из 25", result.partial)
+        self.assertEqual(result.short, [{"type": "def", "want": 25, "got": 10}])
+        self.assertEqual(len(client.calls), 7)       # цикл остановлен, остальные порции не запрашивались
+
+    def test_error_then_success_is_not_partial(self):
+        client = FakeLLM(self.def_cards(0, 10), "не JSON", "не JSON", self.def_cards(10, 5))
+        with mock.patch("backend.llm.asyncio.sleep", new=mock.AsyncMock()):
+            result = self.run_def(client, 15)
+        self.assertEqual(len(result.cards), 15)
+        self.assertIsNone(result.partial)
+
+    def test_unrecoverable_error_stops_immediately_keeping_cards(self):
+        class Err(Exception):
+            status_code = 429
+        client = FakeLLM(self.def_cards(0, 10), Err("slow down"), "unused")
+        result = self.run_def(client, 20)
+        self.assertEqual(len(result.cards), 10)
+        self.assertIsNotNone(result.partial)
+        self.assertEqual(len(client.calls), 2)
+
+    def test_nothing_generated_still_raises(self):
+        client = FakeLLM(*["не JSON"] * 6, "unused")
+        with mock.patch("backend.llm.asyncio.sleep", new=mock.AsyncMock()):
+            with self.assertRaises(GenerationFailed):
+                self.run_def(client, 5)
+        self.assertEqual(len(client.calls), 6)
+
+    def test_split_counts(self):
+        from backend.llm import split_counts
+        self.assertEqual(split_counts({"def": 12, "tf": 3}), [{"def": 10}, {"def": 2, "tf": 3}])
+        self.assertEqual(split_counts({"def": 1, "tf": 2}), [{"def": 1, "tf": 2}])
+        self.assertEqual(split_counts({}), [])
+
     def test_prompt_wraps_user_text_and_mentions_mode(self):
         import json
         client = FakeLLM(json.dumps(good_result()))

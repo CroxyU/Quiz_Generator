@@ -201,7 +201,7 @@ const BUILTIN = [
     {id:'e5',type:'tf',q:'Фраза «I have seen him yesterday» грамматически верна.',truth:false,why:'С yesterday нужен Past Simple — I saw him yesterday.'}
   ]}
 ];
-const SUBJECTS = ['Физика','Математика','Алгебра','Геометрия','Биология','Химия','История','Обществознание','Литература','Английский','Информатика','Другое'];
+const SUBJECTS = ['Физика','Математика','Алгебра','Геометрия','Биология','Химия','История','Обществознание','Русский язык','Литература','Английский','Иностранные языки','Информатика','Другое'];
 
 
 const $ = s => document.querySelector(s);
@@ -965,7 +965,8 @@ function bindDeck(d){
         const res = await api('POST', '/api/sets/' + d.sid + '/more', {counts});
         await loadSets(); await loadSetDetail(d.sid);
         TOOL_OPEN = 'more'; rerenderDeck();
-        toast(`Добавлено карточек: ${res.cards.length}` + (res.short && res.short.length ? ' (меньше, чем просили)' : ''));
+        toast(res.partial ? `Добавлено карточек: ${res.cards.length} — генерация остановилась из-за ошибок ИИ`
+          : `Добавлено карточек: ${res.cards.length}` + (res.short && res.short.length ? ' (меньше, чем просили)' : ''));
       }catch(ex){ msg.textContent = ex.message; msg.style.color = 'var(--bad)'; msg.hidden = false; btn.disabled = false; btn.textContent = 'Догенерировать'; }
     });
   }
@@ -1644,7 +1645,7 @@ const U = {tab:'file', files:[], moreFiles:[], moreText:'', text:'', topic:'', n
   on:{def:true,choice:true,stmt:true,tf:true}, n:{def:6,choice:5,stmt:3,tf:4},
   phase:'form',        // form → processing → [review] → plan → processing → done
   job:'analyze',       // что сейчас делается в фазе processing: 'analyze' (карта) или 'cards' (карточки)
-  step:0, sub:0, note:'', error:'', runId:0, made:null, short:[],
+  step:0, sub:0, note:'', error:'', runId:0, made:null, short:[], partial:'',
   material:'', materialDirty:false, graph:null, capacity:null, origin:'text', srcLabel:''};
 const ANALYZE_STAGES = ['Принимаем материал','Распознаём текст','Строим карту понятий'];
 const CARD_STAGES = ['Составляем вопросы и ответы','Сохраняем колоду'];
@@ -1850,16 +1851,36 @@ function viewProcessing(){
   const analyze = U.job !== 'cards';
   const src = U.tab==='file' && U.files.length ? filesLabel()
     : U.tab==='topic' ? 'темы «'+U.topic.trim()+'»' : analyze ? 'вставленного текста' : 'материала';
-  const stages = stagesOf();
-  return `<section class="process">
+  return `<section class="process" id="procView" data-job="${esc(U.job)}">
     <p class="eyebrow">Обработка</p>
     <h1 style="font-size:clamp(28px,4vw,38px)">${analyze ? 'Строим карту знаний' : 'Собираем '+cardsWord(totalOf(U))}</h1>
     <p class="muted">Из ${esc(src)}</p>
-    ${U.note ? `<p class="fine" aria-live="polite">${esc(U.note)}</p>` : ''}
-    <div class="bar"><span style="width:${((U.step + (U.sub || 0)) / stages.length * 100).toFixed(0)}%"></span></div>
-    <ul class="stages">${stages.map((s,i)=>`<li class="${i<U.step?'done':i===U.step?'now':''}"><span class="dot">${i<U.step?ICON.check:''}</span>${s}</li>`).join('')}</ul>
+    <p class="fine" id="procNote" aria-live="polite"${U.note ? '' : ' hidden'}>${esc(U.note)}</p>
+    <div class="bar"><span id="procBar" style="width:${procPercent()}%"></span></div>
+    <ul class="stages" id="procStages">${stagesHtml()}</ul>
     <div><button type="button" class="btn ghost sm" data-action="cancel">Отменить</button></div>
   </section>`;
+}
+// Единственная шкала экрана обработки. Когда распознаются несколько фото, она отражает именно их:
+// каждое готовое фото добавляет 100/n % (при 4 фото — по 25%). Дальше (карта понятий) держится на 100%,
+// чтобы шкала не откатывалась назад. В остальных случаях — доля пройденных этапов.
+function procPercent(){
+  const p = U.photos;
+  if(U.job !== 'cards' && p && p.total > 1){
+    return (U.step > 1 ? 100 : Math.min(100, p.done / p.total * 100)).toFixed(1);
+  }
+  return ((U.step + (U.sub || 0)) / stagesOf().length * 100).toFixed(1);
+}
+const stagesHtml = () => stagesOf().map((s,i)=>`<li class="${i<U.step?'done':i===U.step?'now':''}"><span class="dot">${i<U.step?ICON.check:''}</span>${s}</li>`).join('');
+// Обновляет экран обработки на месте, не пересоздавая полосу: так срабатывает CSS-переход ширины
+// и шкала плавно прирастает, а не перескакивает. false — экран ещё не нарисован, нужен полный render.
+function patchProcessing(){
+  const view = $('#procView');
+  if(U.phase !== 'processing' || !view || view.dataset.job !== U.job) return false;
+  const note = $('#procNote'); note.textContent = U.note; note.hidden = !U.note;
+  $('#procBar').style.width = procPercent() + '%';
+  $('#procStages').innerHTML = stagesHtml();
+  return true;
 }
 
 function viewDone(){
@@ -1868,6 +1889,7 @@ function viewDone(){
     <div class="row"><a class="btn primary" href="#library">Мои колоды</a><button type="button" class="btn soft" data-action="reset">Загрузить ещё</button></div></section>`;
   const short = U.short.length
     ? `<p class="notice">ИИ вернул меньше карточек, чем вы просили: ${U.short.map(s=>`${TYPE_LABEL[s.type].toLowerCase()} — ${s.got} из ${s.want}`).join('; ')}. Недостающие можно добавить кнопкой «Догенерировать» на странице колоды.</p>` : '';
+  const partial = U.partial ? `<p class="notice">${esc(U.partial)}</p>` : '';
   const nodes = (d.graph && d.graph.nodes || []).length, edges = (d.graph && d.graph.edges || []).length;
   const graphLine = nodes
     ? `<p class="muted">Карта понятий: ${nodes} ${plural(nodes,'понятие','понятия','понятий')} и ${edges} ${plural(edges,'связь','связи','связей')} — откройте вкладки «Конспект» и «Карта понятий».</p>` : '';
@@ -1876,6 +1898,7 @@ function viewDone(){
     <h1 style="font-size:clamp(30px,4.4vw,44px)">${esc(d.title)}</h1>
     <p class="lead">${cardsWord(deckCount(d))}: ${composition(d.cards)}.</p>
     ${graphLine}
+    ${partial}
     ${short}
     <div class="row"><a class="btn primary" href="#study-${d.id}">Начать учить</a><a class="btn ghost" href="#deck-${d.id}">Открыть колоду</a><button type="button" class="btn soft" data-action="reset">Загрузить ещё</button></div>
   </section>`;
@@ -1886,7 +1909,7 @@ function setStep(runId, step, note, sub){
   if(U.runId !== runId) return;
   U.step = step; U.sub = sub || 0;
   if(note !== undefined) U.note = note;
-  if(onUploadPage()) render(false);
+  if(onUploadPage() && !patchProcessing()) render(false);
 }
 // Реальный ход работы модели при создании карточек: сервер присылает события по мере генерации ответа.
 function onGenEvent(runId, ev){
@@ -1903,13 +1926,13 @@ function newRun(job){
   clearInterval(procTimer);
   const runId = ++U.runId;
   genAbort = new AbortController();
-  Object.assign(U, {phase:'processing', job, step:0, sub:0, note:'', error:''});
+  Object.assign(U, {phase:'processing', job, step:0, sub:0, note:'', error:'', photos:null});
   render(false);
   return {runId, signal: genAbort.signal};
 }
 function startAnalysis(){ const {runId, signal} = newRun('analyze'); runAnalysis(runId, signal, {}); }
 function startRebuild(){ const {runId, signal} = newRun('analyze'); runAnalysis(runId, signal, {rebuild:true}); }
-function startCards(){ if(!canCreate()) return; const {runId, signal} = newRun('cards'); U.short = []; U.made = null; runCards(runId, signal); }
+function startCards(){ if(!canCreate()) return; const {runId, signal} = newRun('cards'); U.short = []; U.partial = ''; U.made = null; runCards(runId, signal); }
 function continueAfterReview(){
   const text = U.reviewText.trim();
   if(text.length < 20){ toast('Текст слишком короткий — добавьте текст конспекта'); return; }
@@ -1927,11 +1950,17 @@ function cancelGeneration(){
 // Распознавание фото по одному (бэкенд принимает один файл за запрос). Результат запоминается в файле,
 // поэтому повторно одни и те же фото не распознаются.
 async function ocrFiles(runId, list, signal){
-  const many = list.length > 1, pieces = [];
-  for(let i = 0; i < list.length; i++){
+  const total = list.length, many = total > 1, pieces = [];
+  // Шкала растёт по кусочку на каждое обработанное фото: при 4 фото — +25% после каждого.
+  const progress = (done, note) => {
+    if(U.runId !== runId) return;
+    U.photos = {done, total};
+    setStep(runId, 1, note, many ? done / total : 0);
+  };
+  for(let i = 0; i < total; i++){
     const f = list[i];
     if(f.ocr === undefined){
-      setStep(runId, 1, many ? `Фото ${i+1} из ${list.length}: ${f.name}` : '', many ? i / list.length : 0);
+      progress(i, many ? `Распознаём фото ${i+1} из ${total}: ${f.name}` : '');
       const fd = new FormData();
       fd.append('file', f.obj);
       let res;
@@ -1942,6 +1971,7 @@ async function ocrFiles(runId, list, signal){
       f.ocr = piece;
     }
     pieces.push(f.ocr);
+    if(many) progress(i + 1, `Распознано фото: ${i + 1} из ${total}`);
   }
   return pieces;
 }
@@ -2025,7 +2055,7 @@ async function runCards(runId, signal){
     if(!alive()) return;
     const deck = deckById('sv' + genRes.set_id);
     if(!deck) throw new Error('Колода создана, но не загрузилась. Откройте её в разделе «Мои колоды».');
-    U.made = deck; U.short = genRes.short || []; U.phase = 'done';
+    U.made = deck; U.short = genRes.short || []; U.partial = genRes.partial || ''; U.phase = 'done';
     clearDraft();
     if(!onUploadPage()) toast(`Колода «${deck.title}» готова — она в разделе «Мои колоды»`);
   } catch(e) {
@@ -2651,7 +2681,7 @@ document.addEventListener('click', async e=>{
     else if(act==='review-back'){ Object.assign(U,{phase:'form', step:0, note:''}); render(true); }
     else if(act==='reset'){
       Object.assign(U,{files:[],moreFiles:[],moreText:'',text:'',topic:'',name:'',folder:'',reviewText:'',material:'',materialDirty:false,
-        graph:null,capacity:null,srcLabel:'',phase:'form',job:'analyze',step:0,sub:0,note:'',error:'',made:null,short:[]});
+        graph:null,capacity:null,srcLabel:'',phase:'form',job:'analyze',step:0,sub:0,note:'',error:'',made:null,short:[],partial:''});
       clearDraft(); render(false);
     }
     else if(act==='copy-shared'){

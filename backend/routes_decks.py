@@ -226,7 +226,7 @@ async def _save_new_set(session: AsyncSession, user_id: int, payload: GenerateRe
 def _result_body(new_set: FlashcardSet, result) -> Dict[str, Any]:
     return {
         "set_id": new_set.id, "graph": result.graph, "cards": result.cards,
-        "summary": new_set.summary, "short": result.short,
+        "summary": new_set.summary, "short": result.short, "partial": result.partial,
     }
 
 
@@ -547,7 +547,7 @@ async def generate_more(
     rows = [card_row(c, set_id) for c in result.cards]
     db.add_all(rows)
     await db.commit()
-    return {"cards": [card_payload(r) for r in rows], "short": result.short}
+    return {"cards": [card_payload(r) for r in rows], "short": result.short, "partial": result.partial}
 
 
 @router.post("/api/cards/{card_id}/grade")
