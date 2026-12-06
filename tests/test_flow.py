@@ -60,6 +60,15 @@ class PromptContentTests(unittest.TestCase):
         self.assertNotIn("cards", text.split("Структура JSON")[1].split("Граф (карта")[0])   # на этом шаге карточек нет
         self.assertIn("summary", prompts.build_analysis_system_prompt("topic"))
 
+    def test_graph_rules_forbid_refusal_and_require_bridge_nodes(self):
+        for text in (prompts.build_analysis_system_prompt("text"), prompts.build_analysis_system_prompt("topic"),
+                     prompts.build_system_prompt("text", True, "mid", with_graph=True)):
+            self.assertIn("Граф строится ВСЕГДА", text)
+            self.assertIn("Никогда не отказывайся", text)
+            self.assertIn("ОБЯЗАН сам ввести", text)
+            self.assertIn("СВЯЗНЫМ", text)
+        self.assertIn("связующие обобщающие вершины", prompts.build_analysis_user_prompt("text", "конспект"))
+
     def test_yes_no_type_is_gone(self):
         self.assertNotIn("yn", prompts.CARD_TYPES)
         self.assertNotIn("«да» или «нет»", prompts.build_system_prompt("text", True, "mid"))

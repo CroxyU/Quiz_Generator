@@ -27,6 +27,8 @@ MAX_PER_TYPE = 50
 MAX_TOTAL_CARDS = 250
 MAX_SUMMARY_CHARS = 60_000
 MAX_CONCEPTS_PER_CARD = 5
+BATCH_SIZE = 10         # карточек за один запрос к модели: так готовую часть можно сохранить, если дальше будут сбои
+MAX_BATCH_ERRORS = 2    # больше стольких неудачных запросов за генерацию — останавливаемся и отдаём то, что есть
 
 WORDS_PER_CARD = 12     # примерно столько слов материала нужно на один хороший вопрос
 MIN_CAPACITY = 8        # даже самый короткий материал позволяет сделать несколько карточек
@@ -52,12 +54,16 @@ class GenerationTooLong(ValueError):
 
 
 class GenerationFailed(Exception):
-    """Итоговая ошибка генерации: код HTTP и безопасное для клиента сообщение."""
+    """Итоговая ошибка генерации: код HTTP и безопасное для клиента сообщение.
 
-    def __init__(self, status_code: int, detail: str):
+    retryable=False — повтор запроса бессмыслен (квота, доступ, слишком большой запрос).
+    """
+
+    def __init__(self, status_code: int, detail: str, retryable: bool = True):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.retryable = retryable
 
 
 @dataclass
@@ -66,6 +72,8 @@ class GenerationResult:
     cards: List[Dict[str, Any]]
     summary: Optional[str]
     short: List[Dict[str, Any]] = field(default_factory=list)
+    # Текст-предупреждение, если генерация остановилась из-за ошибок ИИ и вернулась только часть карточек.
+    partial: Optional[str] = None
 
 
 @dataclass
@@ -232,13 +240,15 @@ def check_graph_density(graph: Dict[str, Any]) -> None:
     if len(edges) < wanted:
         raise InvalidGenerationOutput(
             f"Граф слишком разрежен: {len(edges)} связей на {n} понятий, нужно не меньше {int(n * 1.5)}. "
-            "Добавь промежуточные понятия и перекрёстные связи между разными ветвями"
+            "Где прямых связей не хватает, введи связующие обобщающие вершины (категории, процессы, контекст) "
+            "и свяжи понятия через них; добавь перекрёстные связи между разными ветвями"
         )
     linked = {e["source"] for e in edges} | {e["target"] for e in edges}
     isolated = [x["label"] for x in nodes if x["id"] not in linked]
     if len(isolated) > max(1, n // 7):
         raise InvalidGenerationOutput(
-            f"У понятий нет связей: {', '.join(isolated[:6])}. Свяжи каждое понятие минимум с двумя другими"
+            f"У понятий нет связей: {', '.join(isolated[:6])}. Свяжи каждое понятие минимум с двумя другими — "
+            "если прямой связи нет, через добавленную связующую обобщающую вершину"
         )
 
 
@@ -502,12 +512,15 @@ async def _ask_model(
 
         except GenerationTooLong:
             raise GenerationFailed(
-                422, "Материал или число карточек слишком велики. Сократите конспект или уменьшите количество карточек."
+                422, "Материал или число карточек слишком велики. Сократите конспект или уменьшите количество карточек.",
+                retryable=False,
             )
         except LLMRateLimited:
-            raise GenerationFailed(429, "ИИ-сервис ограничил частоту или объём запросов. Повторите позже.")
+            raise GenerationFailed(429, "ИИ-сервис ограничил частоту или объём запросов. Повторите позже.", retryable=False)
         except LLMAccessDenied:
-            raise GenerationFailed(502, "ИИ-сервис отклонил доступ. Проверьте API-ключ и права на модель.")
+            raise GenerationFailed(
+                502, "ИИ-сервис отклонил доступ. Проверьте API-ключ и права на модель.", retryable=False,
+            )
         except LLMTimeout:
             raise GenerationFailed(504, "ИИ-сервис не ответил вовремя. Попробуйте ещё раз.")
         except LLMUnavailable:
@@ -569,29 +582,105 @@ async def generate_study_material(
     existing_questions: Optional[List[str]] = None,
     on_progress: Optional[ProgressCallback] = None,
 ) -> GenerationResult:
-    """Запрашивает у модели карточки (и граф, если with_graph). Бросает GenerationFailed при неудаче.
+    """Запрашивает у модели карточки (и граф, если with_graph) порциями по BATCH_SIZE штук.
+
+    Готовые карточки копятся в списке. Если запросы к модели провалились больше MAX_BATCH_ERRORS раз
+    (или ошибка неисправима — квота, доступ), цикл прерывается и возвращается то, что уже получено,
+    с пояснением в GenerationResult.partial. GenerationFailed бросается, только если не получено ничего.
 
     on_progress получает события {"stage": "model" | "graph" | "cards" | "retry", ...}.
     nodes — понятия уже построенной карты: карточки привязываются к их id.
     """
     expected = {t: int(counts.get(t, 0)) for t in CARD_TYPES}
-    include_summary = mode == "topic" and with_graph
-    known_ids = [n["id"] for n in (nodes or []) if isinstance(n, dict) and "id" in n]
+    total = sum(expected.values())
+    batches = split_counts(expected) or [expected]
 
-    def parse(data: Any, is_last: bool) -> GenerationResult:
-        graph, cards, summary, short = validate_generation_result(
-            data, expected, allow_shortage=is_last, require_summary=include_summary,
-            require_graph=with_graph, known_node_ids=known_ids, enforce_density=not is_last,
+    cards: List[Dict[str, Any]] = []              # успешно сгенерированные карточки — копятся по мере получения
+    asked: List[str] = list(existing_questions or [])
+    graph: Optional[Dict[str, Any]] = None
+    summary: Optional[str] = None
+    errors = 0
+    last_error: Optional[GenerationFailed] = None
+    index = 0
+
+    while index < len(batches):
+        batch = batches[index]
+        need_graph = with_graph and graph is None     # граф и конспект приходят с первой удавшейся порцией
+        batch_nodes = graph["nodes"] if graph else nodes
+        known_ids = [n["id"] for n in (batch_nodes or []) if isinstance(n, dict) and "id" in n]
+        include_summary = mode == "topic" and need_graph
+        offset = len(cards)
+
+        def parse(data: Any, is_last: bool, batch=batch, need_graph=need_graph,
+                  include_summary=include_summary, known_ids=known_ids) -> GenerationResult:
+            g, part, s, short = validate_generation_result(
+                data, batch, allow_shortage=is_last, require_summary=include_summary,
+                require_graph=need_graph, known_node_ids=known_ids, enforce_density=not is_last,
+            )
+            return GenerationResult(graph=g, cards=part, summary=s, short=short)
+
+        async def forward(event: Dict[str, Any], offset=offset, later=index > 0) -> None:
+            stage = event.get("stage")
+            if stage == "cards":     # прогресс по порции пересчитываем в прогресс по всей генерации
+                event = {**event, "done": offset + event.get("done", 0), "total": total}
+            elif later and stage in ("model", "graph"):
+                return
+            await on_progress(event)
+
+        try:
+            part = await _ask_model(
+                llm,
+                system_prompt=build_system_prompt(mode, strict, difficulty, with_graph=need_graph, nodes=batch_nodes),
+                user_prompt=build_user_prompt(mode, text, batch, asked or None),
+                schema=build_schema(include_summary=include_summary, include_graph=need_graph),
+                schema_name="study_graph_and_flashcards",
+                parse=parse,
+                tracker_factory=lambda batch=batch, need_graph=need_graph: ProgressTracker(sum(batch.values()), need_graph),
+                on_progress=forward if on_progress is not None else None,
+            )
+        except GenerationFailed as exc:
+            errors += 1
+            last_error = exc
+            print(f"Генерация: порция {index + 1}/{len(batches)} не удалась ({errors}/{MAX_BATCH_ERRORS + 1}): {exc.detail}")
+            if not exc.retryable or errors > MAX_BATCH_ERRORS:
+                break
+            continue    # та же порция ещё раз
+
+        if need_graph:
+            graph, summary = part.graph, part.summary
+        cards.extend(part.cards)
+        asked.extend(c["q"] for c in part.cards)
+        index += 1
+
+    if not cards:
+        raise last_error or GenerationFailed(502, "Не удалось получить корректный результат от ИИ.")
+
+    partial = None
+    if index < len(batches):
+        partial = (
+            f"Генерация остановилась из-за ошибок ИИ: создано карточек {len(cards)} из {total}. "
+            "Недостающие можно добавить кнопкой «Догенерировать» на странице колоды."
         )
-        return GenerationResult(graph=graph, cards=cards, summary=summary, short=short)
+    got = {t: sum(1 for c in cards if c["type"] == t) for t in CARD_TYPES}
+    short = [{"type": t, "want": expected[t], "got": got[t]} for t in CARD_TYPES if got[t] < expected[t]]
+    return GenerationResult(graph=graph, cards=cards, summary=summary, short=short, partial=partial)
 
-    return await _ask_model(
-        llm,
-        system_prompt=build_system_prompt(mode, strict, difficulty, with_graph=with_graph, nodes=nodes),
-        user_prompt=build_user_prompt(mode, text, expected, existing_questions),
-        schema=build_schema(include_summary=include_summary, include_graph=with_graph),
-        schema_name="study_graph_and_flashcards",
-        parse=parse,
-        tracker_factory=lambda: ProgressTracker(sum(expected.values()), with_graph),
-        on_progress=on_progress,
-    )
+
+def split_counts(counts: Dict[str, int], size: int = BATCH_SIZE) -> List[Dict[str, int]]:
+    """Делит {тип: количество} на порции не больше size карточек: {"def": 12, "tf": 3} → [{"def": 10}, {"def": 2, "tf": 3}]."""
+    batches: List[Dict[str, int]] = []
+    current: Dict[str, int] = {}
+    room = size
+    for card_type in CARD_TYPES:
+        left = counts.get(card_type, 0)
+        while left > 0:
+            take = min(left, room)
+            current[card_type] = current.get(card_type, 0) + take
+            left -= take
+            room -= take
+            if room == 0:
+                batches.append(current)
+                current, room = {}, size
+    if current:
+        batches.append(current)
+    return batches
